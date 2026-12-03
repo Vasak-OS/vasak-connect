@@ -244,6 +244,22 @@ pub fn verify_hello(peer: &PeerInfo, tls_fingerprint: &str) -> Result<(), HelloE
     Ok(())
 }
 
+/// Cota de caracteres del nombre del par para lo que se le muestra a la persona.
+pub const MAX_PEER_NAME_CHARS: usize = 64;
+
+/// Limpia el nombre del par antes de mostrarlo en un aviso del sistema o en la UI.
+///
+/// Lo elige quien está del otro lado, sin parear todavía: sin acotarlo podría
+/// meter saltos de línea o escapes para falsear el texto del aviso, o un nombre
+/// larguísimo para inflar cada notificación. Se sacan los caracteres de control
+/// y se corta a [`MAX_PEER_NAME_CHARS`] (por carácter, no por byte).
+pub fn sanitize_peer_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PEER_NAME_CHARS)
+        .collect()
+}
+
 // ── SAS con compromiso (RFC 6189) ────────────────────────────────────────────
 //
 // El pareo ya no deriva un código de dos huellas públicas de larga vida —que un
@@ -1693,5 +1709,30 @@ mod tests {
         let name = format!("a.{}", "😀".repeat(63));
         let out = numbered_filename(&name, 1);
         assert!(out.len() <= 255, "{} bytes", out.len());
+    }
+
+    #[test]
+    fn el_nombre_del_par_pierde_los_caracteres_de_control() {
+        assert_eq!(
+            sanitize_peer_name("Tel\n\u{7}\r\t\0\u{1b}éfono"),
+            "Teléfono"
+        );
+    }
+
+    #[test]
+    fn el_nombre_largo_se_corta_por_caracteres_y_no_por_bytes() {
+        // 'é' pesa 2 bytes y el emoji 4: un corte a 64 bytes caería a mitad de carácter.
+        let name = format!("{}{}", "é".repeat(40), "😀".repeat(40));
+        let out = sanitize_peer_name(&name);
+        assert_eq!(out.chars().count(), MAX_PEER_NAME_CHARS);
+        assert!(out.starts_with(&"é".repeat(40)));
+        assert!(out.ends_with(&"😀".repeat(24)));
+    }
+
+    #[test]
+    fn el_nombre_normal_pasa_igual() {
+        assert_eq!(sanitize_peer_name("Pixel 8 de Ana"), "Pixel 8 de Ana");
+        let justo = "a".repeat(MAX_PEER_NAME_CHARS);
+        assert_eq!(sanitize_peer_name(&justo), justo);
     }
 }

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ring::agreement;
 use ring::rand::SystemRandom;
@@ -89,6 +89,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// se queda ocupando lugar se cierra: así no se puede tener el cupo lleno de
 /// sesiones a medio parear para siempre.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
+/// Ventana de agrupación de los avisos de pareo entrantes (ver
+/// [`allow_pair_prompt`]).
+const PAIR_PROMPT_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// Cuánto se espera cada trozo de un archivo entrante antes de dar la
 /// transferencia por muerta. Es un plazo de inactividad —se reinicia con cada
@@ -176,6 +179,10 @@ pub struct ChannelRuntime {
     /// [`MAX_CONCURRENT_FILE_TRANSFERS`]). Cada recepción toma un permiso antes de
     /// spawnear y lo suelta al terminar.
     file_transfers: Arc<Semaphore>,
+    /// Cuándo se mostró el último aviso de pareo entrante. Global a propósito: un
+    /// par sin parear puede disparar el handshake a repetición y ciclar certs para
+    /// reaparecer como sesiones nuevas, así que el throttle no puede ser por par.
+    last_pair_prompt: Option<Instant>,
 }
 
 impl ChannelRuntime {
@@ -363,6 +370,7 @@ pub async fn run(connection: zbus::Connection, state: Arc<Mutex<State>>) {
             sessions: HashMap::new(),
             commands: command_tx,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
+            last_pair_prompt: None,
         });
     }
 
@@ -560,6 +568,11 @@ async fn handle_session<S>(
         debug!(%err, "Hello rechazado");
         return;
     }
+
+    // El nombre lo elige el par, sin parear todavía, y va a un aviso del sistema
+    // y a la UI de ajustes: se acota y se limpia antes de usarlo en cualquier lado.
+    let mut peer = peer;
+    peer.name = pure::sanitize_peer_name(&peer.name);
 
     // El `device_id` se deriva de la huella del certificado, **no** se toma el que
     // el par declara: así la identidad con la que se lo recuerda y se decide la
@@ -784,6 +797,14 @@ where
 // mensaje necesita (quién, con qué huellas, por dónde contestar y a dónde emitir);
 // juntarlos en una estructura sólo para la cuenta no lo haría más claro.
 #[allow(clippy::too_many_arguments)]
+/// ¿Mostrar ahora un aviso de pareo entrante? Se agrupa a uno por
+/// [`PAIR_PROMPT_COOLDOWN`] para que un par no pareado no tape el área de avisos.
+fn allow_pair_prompt(last: Option<Instant>, now: Instant) -> bool {
+    last.map_or(true, |previous| {
+        now.duration_since(previous) >= PAIR_PROMPT_COOLDOWN
+    })
+}
+
 async fn handle_message<W>(
     message: Message,
     device_id: &str,
@@ -882,13 +903,32 @@ where
             // El aviso del sistema es para el pedido entrante, ya con el SAS
             // derivado. La señal de D-Bus la emite `apply_pairing_over_writer`.
             if let Some(code) = action.notify_code.clone() {
-                notify::send(
-                    connection,
-                    &format!("{} quiere conectarse", peer.name),
-                    &format!("Confirmá el código {code} para parear."),
-                    notify::PHONE_ICON,
-                )
-                .await;
+                // Agrupar los avisos de pareo: un par no pareado puede repetir el
+                // handshake y ciclar certs para reaparecer. El throttle es global
+                // (en el runtime del canal), no por par.
+                let show = {
+                    let mut guard = state.lock().await;
+                    match guard.channel.as_mut() {
+                        Some(channel) => {
+                            let now = Instant::now();
+                            let ok = allow_pair_prompt(channel.last_pair_prompt, now);
+                            if ok {
+                                channel.last_pair_prompt = Some(now);
+                            }
+                            ok
+                        }
+                        None => true,
+                    }
+                };
+                if show {
+                    notify::send(
+                        connection,
+                        &format!("{} quiere conectarse", peer.name),
+                        &format!("Confirmá el código {code} para parear."),
+                        notify::PHONE_ICON,
+                    )
+                    .await;
+                }
             }
             apply_pairing_over_writer(
                 action,
@@ -1962,6 +2002,7 @@ mod tests {
                 .collect(),
             commands,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
+            last_pair_prompt: None,
         }
     }
 
@@ -2371,5 +2412,32 @@ mod tests {
             "otra sesión con el mismo device_id no hereda el endpoint"
         );
         assert_eq!(session_peer_endpoint(&state, "otro", 7).await, None);
+    }
+
+    #[test]
+    fn sin_aviso_previo_se_muestra_el_de_pareo() {
+        assert!(allow_pair_prompt(None, Instant::now()));
+    }
+
+    #[test]
+    fn un_segundo_aviso_de_pareo_dentro_de_la_ventana_se_agrupa() {
+        let t0 = Instant::now();
+        assert!(!allow_pair_prompt(Some(t0), t0));
+        assert!(!allow_pair_prompt(
+            Some(t0),
+            t0 + PAIR_PROMPT_COOLDOWN - Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn pasada_la_ventana_vuelve_a_mostrarse_el_aviso_de_pareo() {
+        let t0 = Instant::now();
+        assert!(allow_pair_prompt(Some(t0), t0 + PAIR_PROMPT_COOLDOWN));
+        assert!(allow_pair_prompt(Some(t0), t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn el_runtime_arranca_sin_aviso_de_pareo_registrado() {
+        assert!(runtime(vec![]).last_pair_prompt.is_none());
     }
 }
