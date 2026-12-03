@@ -3129,4 +3129,44 @@ mod tests {
             let _ = std::fs::remove_dir_all(d);
         }
     }
+
+    /// Escritor que acepta todo pero cuyo `flush` siempre falla.
+    struct FlushFalla;
+
+    impl tokio::io::AsyncWrite for FlushFalla {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("flush roto")))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn un_flush_fallido_de_un_archivo_vacio_no_emite_progreso() {
+        let dir = scratch_dir("flush-falla");
+        let path = dir.join("vacio.txt");
+        std::fs::write(&path, b"").unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let res = stream_file_to_peer(&mut file, &mut FlushFalla, 0, &tx).await;
+
+        assert!(res.is_err(), "el flush roto debe ser error: {res:?}");
+        assert!(rx.try_recv().is_err(), "no se anuncia un 100% falso");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
