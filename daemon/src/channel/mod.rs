@@ -200,6 +200,11 @@ pub struct ChannelRuntime {
     /// par sin parear puede disparar el handshake a repetición y ciclar certs para
     /// reaparecer como sesiones nuevas, así que el throttle no puede ser por par.
     last_pair_prompt: Option<Instant>,
+    /// La conexión de D-Bus del servicio, para que las tareas que arranca el canal
+    /// (p. ej. servir un archivo saliente) emitan sus señales sin que el método de
+    /// D-Bus tenga que recibir la conexión como parámetro. La pone `run`; es `None`
+    /// sólo en pruebas, que construyen el runtime sin bus.
+    connection: Option<zbus::Connection>,
 }
 
 impl ChannelRuntime {
@@ -388,6 +393,7 @@ pub async fn run(connection: zbus::Connection, state: Arc<Mutex<State>>) {
             commands: command_tx,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             last_pair_prompt: None,
+            connection: Some(connection.clone()),
         });
     }
 
@@ -1366,14 +1372,20 @@ async fn write_payload(
 /// de fin; o un error si no se puede siquiera empezar.
 pub async fn send_file(
     state: &Arc<Mutex<State>>,
-    connection: &zbus::Connection,
     device_id: &str,
     path: &str,
 ) -> Result<String, String> {
     // Toda la validación y el armado (archivo, par pareado, puerto, oferta) viven
     // en `prepare_send`, que no toca D-Bus y por eso se puede probar. Acá sólo
-    // queda enganchar la conexión de D-Bus a la tarea que sirve los bytes.
+    // queda enganchar la conexión a la tarea que sirve los bytes; la conexión sale
+    // del runtime (la guardó `run`), para que el método de D-Bus no la reciba y
+    // quede como un delegador mínimo.
     let prepared = prepare_send(state, device_id, path).await?;
+    let connection = {
+        let guard = state.lock().await;
+        guard.channel.as_ref().and_then(|ch| ch.connection.clone())
+    }
+    .ok_or("el canal no tiene conexión de D-Bus")?;
     let id = prepared.id.clone();
     tokio::spawn(serve_file(
         prepared.listener,
@@ -1384,7 +1396,7 @@ pub async fn send_file(
         prepared.permit,
         device_id.to_string(),
         prepared.id,
-        connection.clone(),
+        connection,
     ));
     Ok(id)
 }
@@ -1659,14 +1671,17 @@ where
             let _ = progress.send(sent);
         }
     }
-    // Un archivo vacío no entra al bucle, así que el progreso final (0 de 0) no se
-    // emitió arriba: se emite acá para que la UI vea el 100% también en ese caso.
-    // Para un archivo no vacío el bucle ya mandó `sent == size`, y esto no dispara.
-    if size == 0 {
-        let _ = progress.send(0);
-    }
     match timeout(WRITE_TIMEOUT, writer.flush()).await {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => {
+            // Un archivo vacío no entra al bucle, así que el progreso final (0 de 0)
+            // no se emitió arriba: se emite acá, **después** de vaciar bien, para no
+            // anunciar el 100% si el flush falla. Para un archivo no vacío el bucle
+            // ya mandó `sent == size` y esto no dispara.
+            if size == 0 {
+                let _ = progress.send(0);
+            }
+            Ok(())
+        }
         Ok(Err(err)) => Err(format!("no se pudo vaciar el envío al par: {err}")),
         Err(_) => Err("el envío no se vació a tiempo".into()),
     }
@@ -2372,6 +2387,7 @@ mod tests {
             commands,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             last_pair_prompt: None,
+            connection: None,
         }
     }
 

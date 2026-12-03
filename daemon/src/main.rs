@@ -355,13 +355,8 @@ impl ConnectService {
     /// Devuelve el id de la transferencia: el panel lo usa para casar las señales
     /// `file_send_progress` y `file_send_finished`. Error si el archivo no existe o
     /// no es legible, o si no hay un par pareado y conectado con ese id.
-    async fn send_file(
-        &self,
-        #[zbus(connection)] connection: &zbus::Connection,
-        device_id: &str,
-        path: &str,
-    ) -> Result<String, FdoError> {
-        channel::send_file(&self.state, connection, device_id, path)
+    async fn send_file(&self, device_id: &str, path: &str) -> Result<String, FdoError> {
+        channel::send_file(&self.state, device_id, path)
             .await
             .map_err(FdoError::Failed)
     }
