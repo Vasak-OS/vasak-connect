@@ -905,6 +905,33 @@ fn truncate_to_bytes(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+// ── Envío de archivos ────────────────────────────────────────────────────────
+
+/// Arma el `FileOffer` para anunciar un archivo saliente, o `None` si no se puede
+/// ofrecer: nombre vacío o tamaño sobre el tope que el otro lado aceptaría
+/// ([`MAX_FILE_SIZE`]) —ofrecer algo más grande sólo lograría que lo rechace tras
+/// conectarse al puerto de carga—. El `mime` va vacío: el receptor no lo usa (ver
+/// [`wire::FileOffer`]), así que no vale adivinarlo. El nombre sale del último
+/// componente de la ruta local (archivo propio); el receptor igual lo sanea, por
+/// eso acá sólo se exige que no sea vacío.
+pub fn build_outgoing_offer(
+    id: String,
+    name: &str,
+    size: u64,
+    port: u16,
+) -> Option<wire::FileOffer> {
+    if name.is_empty() || size > MAX_FILE_SIZE {
+        return None;
+    }
+    Some(wire::FileOffer {
+        id,
+        name: name.to_string(),
+        size,
+        mime: String::new(),
+        payload_port: port,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1734,5 +1761,24 @@ mod tests {
         assert_eq!(sanitize_peer_name("Pixel 8 de Ana"), "Pixel 8 de Ana");
         let justo = "a".repeat(MAX_PEER_NAME_CHARS);
         assert_eq!(sanitize_peer_name(&justo), justo);
+    }
+
+    #[test]
+    fn la_oferta_saliente_rechaza_nombre_vacio_y_tamano_sobre_el_tope() {
+        assert!(build_outgoing_offer("t".into(), "", 1, 9).is_none());
+        assert!(build_outgoing_offer("t".into(), "a", MAX_FILE_SIZE + 1, 9).is_none());
+        assert!(build_outgoing_offer("t".into(), "a", MAX_FILE_SIZE, 9).is_some());
+    }
+
+    #[test]
+    fn la_oferta_saliente_valida_lleva_los_campos_y_mime_vacio() {
+        let o = build_outgoing_offer("id1".into(), "foto.jpg", 42, 5555).unwrap();
+        assert_eq!(o.id, "id1");
+        assert_eq!(o.name, "foto.jpg");
+        assert_eq!(o.size, 42);
+        assert_eq!(o.mime, "");
+        assert_eq!(o.payload_port, 5555);
+        // Un archivo vacío es válido de ofrecer.
+        assert!(build_outgoing_offer("t".into(), "a", 0, 1).is_some());
     }
 }
