@@ -350,6 +350,17 @@ impl ConnectService {
         channel::send_clipboard(&self.state, text).await
     }
 
+    /// Envía un archivo local a un par pareado y conectado. Abre un puerto TLS de
+    /// carga, le anuncia el archivo al par y le sirve los bytes cuando se conecta.
+    /// Devuelve el id de la transferencia: el panel lo usa para casar las señales
+    /// `file_send_progress` y `file_send_finished`. Error si el archivo no existe o
+    /// no es legible, o si no hay un par pareado y conectado con ese id.
+    async fn send_file(&self, device_id: &str, path: &str) -> Result<String, FdoError> {
+        channel::send_file(&self.state, device_id, path)
+            .await
+            .map_err(FdoError::Failed)
+    }
+
     /// The cameras on a device.
     ///
     /// Cached: the phone has to walk every sensor mode to answer, which takes
@@ -545,6 +556,28 @@ impl ConnectService {
     #[zbus(signal)]
     async fn file_received(emitter: &SignalEmitter<'_>, name: &str, path: &str)
         -> zbus::Result<()>;
+
+    /// Progreso de un envío saliente: `sent` de `total` bytes mandados al par. El
+    /// `id` es el que devolvió [`ConnectService::send_file`].
+    #[zbus(signal)]
+    async fn file_send_progress(
+        emitter: &SignalEmitter<'_>,
+        device_id: &str,
+        id: &str,
+        sent: u64,
+        total: u64,
+    ) -> zbus::Result<()>;
+
+    /// Fin de un envío saliente: `ok` si llegó entero; si no, `error` dice por qué
+    /// (el par no se conectó, presentó otra huella, o se cortó a mitad).
+    #[zbus(signal)]
+    async fn file_send_finished(
+        emitter: &SignalEmitter<'_>,
+        device_id: &str,
+        id: &str,
+        ok: bool,
+        error: &str,
+    ) -> zbus::Result<()>;
 }
 
 pub(crate) fn now_iso8601() -> String {

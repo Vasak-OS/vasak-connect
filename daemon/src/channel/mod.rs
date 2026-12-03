@@ -53,6 +53,10 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 /// para no derivar el temporal de nada que el par controle.
 static NEXT_PART_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Numerador de envíos: da a cada transferencia saliente un id único con el que
+/// el panel correlaciona las señales de progreso y de fin.
+static NEXT_SEND_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Cada cuánto se manda un `Ping` para mantener viva la sesión y notar un corte
 /// que el socket todavía no reportó.
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -112,6 +116,19 @@ const PAYLOAD_TRAILER_GRACE: Duration = Duration::from_secs(3);
 /// par abra miles; una de más se rechaza con `FileResult { ok: false }` en vez
 /// de encolarse.
 const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
+
+/// Cuánto se espera a que el par se conecte al puerto de carga de un envío antes
+/// de darlo por fallido. Un par pareado disca apenas recibe el `FileOffer` (como
+/// hace la recepción de este lado), así que es un plazo generoso, no la demora
+/// esperada; si el par rechaza el archivo nunca se conecta, y este plazo es lo que
+/// libera el puerto y el permiso en vez de dejarlos tomados para siempre.
+const SEND_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Cada cuántos bytes servidos se emite una señal de progreso. Emitir por cada
+/// trozo de 64 KiB haría decenas de miles de señales para un archivo grande; un
+/// escalón de 1 MiB basta para una barra fluida sin inundar D-Bus. El progreso
+/// final (los `size` bytes) se emite siempre, caiga donde caiga el escalón.
+const PROGRESS_STEP: u64 = 1024 * 1024;
 
 /// Lo que un par anunció por mDNS y dónde alcanzarlo.
 pub struct Discovered {
@@ -183,6 +200,11 @@ pub struct ChannelRuntime {
     /// par sin parear puede disparar el handshake a repetición y ciclar certs para
     /// reaparecer como sesiones nuevas, así que el throttle no puede ser por par.
     last_pair_prompt: Option<Instant>,
+    /// La conexión de D-Bus del servicio, para que las tareas que arranca el canal
+    /// (p. ej. servir un archivo saliente) emitan sus señales sin que el método de
+    /// D-Bus tenga que recibir la conexión como parámetro. La pone `run`; es `None`
+    /// sólo en pruebas, que construyen el runtime sin bus.
+    connection: Option<zbus::Connection>,
 }
 
 impl ChannelRuntime {
@@ -371,6 +393,7 @@ pub async fn run(connection: zbus::Connection, state: Arc<Mutex<State>>) {
             commands: command_tx,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             last_pair_prompt: None,
+            connection: Some(connection.clone()),
         });
     }
 
@@ -1063,11 +1086,12 @@ where
             }
             true
         }
-        // El `FileResult` es la respuesta a una transferencia **saliente** (el
-        // escritorio envía), que es de un PR posterior. Del lado receptor no hace
-        // falta: se reconoce y se ignora sin cerrar la sesión.
-        Message::FileResult { .. } => {
-            debug!(%device_id, "envío de archivos aún no implementado; se ignora el FileResult");
+        // El `FileResult` es la respuesta del par a un envío **saliente**. Para la
+        // UI del escritorio la tarea que sirve el archivo ya es la autoridad (emite
+        // `file_send_finished` según los bytes que logró mandar), así que esto es
+        // informativo: se registra y se ignora sin cerrar la sesión.
+        Message::FileResult { id, ok } => {
+            debug!(%device_id, %id, ok, "el par informó el resultado de un envío");
             true
         }
         // Un segundo `Hello` en la misma sesión no tiene sentido (ya se consumió en
@@ -1337,6 +1361,330 @@ async fn write_payload(
         .await
         .map_err(|err| format!("no se pudo vaciar el temporal: {err}"))?;
     Ok(())
+}
+
+/// Envía un archivo local a un par pareado y conectado. Es la superficie del
+/// método de D-Bus `send_file`: valida el archivo y el par, abre un puerto TLS de
+/// carga, le anuncia el `FileOffer` al par por la sesión de control, y deja que
+/// una tarea sirva los bytes cuando el par disque (simétrico a [`download_file`],
+/// que es la recepción: allá nosotros discamos, acá servimos). Devuelve el id de
+/// la transferencia, con el que el panel correlaciona las señales de progreso y
+/// de fin; o un error si no se puede siquiera empezar.
+pub async fn send_file(
+    state: &Arc<Mutex<State>>,
+    device_id: &str,
+    path: &str,
+) -> Result<String, String> {
+    // Toda la validación y el armado (archivo, par pareado, puerto, oferta) viven
+    // en `prepare_send`, que no toca D-Bus y por eso se puede probar. Acá sólo
+    // queda enganchar la conexión a la tarea que sirve los bytes; la conexión sale
+    // del runtime (la guardó `run`), para que el método de D-Bus no la reciba y
+    // quede como un delegador mínimo.
+    let prepared = prepare_send(state, device_id, path).await?;
+    let connection = {
+        let guard = state.lock().await;
+        guard.channel.as_ref().and_then(|ch| ch.connection.clone())
+    }
+    .ok_or("el canal no tiene conexión de D-Bus")?;
+    let id = prepared.id.clone();
+    tokio::spawn(serve_file(
+        prepared.listener,
+        prepared.acceptor,
+        prepared.file,
+        prepared.size,
+        prepared.fingerprint,
+        prepared.permit,
+        device_id.to_string(),
+        prepared.id,
+        connection,
+    ));
+    Ok(id)
+}
+
+/// Lo que `prepare_send` deja listo para que la tarea de `serve_file` sirva el
+/// archivo: el puerto TLS ya abierto y su aceptador, la ruta y el tamaño, la huella
+/// fijada contra la que comprobar al par, el permiso del semáforo y el id de la
+/// transferencia (ya anunciada al par por la sesión de control).
+struct PreparedSend {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    /// El archivo ya abierto: se abre al pedir el envío, no al servir, para fallar
+    /// sincrónicamente si es ilegible y para que el descriptor quede fijado al
+    /// inodo (un symlink plantado después no desvía el envío).
+    file: tokio::fs::File,
+    size: u64,
+    fingerprint: String,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    id: String,
+}
+
+/// Valida un envío y lo deja listo: comprueba el archivo, exige un par pareado y
+/// conectado, toma el permiso de transferencia, abre el puerto TLS de carga, arma
+/// el `FileOffer` y se lo anuncia al par por la sesión de control. No toca D-Bus
+/// —eso queda para la tarea que sirve—, así que se puede probar entero. Devuelve
+/// las piezas para servir, o el motivo por el que no se puede ni empezar.
+async fn prepare_send(
+    state: &Arc<Mutex<State>>,
+    device_id: &str,
+    path: &str,
+) -> Result<PreparedSend, String> {
+    // El archivo tiene que existir y ser un archivo regular. Se **abre** acá (no al
+    // servir): un archivo inexistente o ilegible falla ya, con un error que vuelve
+    // sincrónico por D-Bus en vez de recién en `file_send_finished`; y el descriptor
+    // queda fijado al inodo, así un symlink plantado en la ventana de espera no
+    // desvía el envío a otro archivo. El tamaño sale del `fstat` del descriptor ya
+    // abierto, para anunciarlo y servir exactamente esos bytes.
+    let path = std::path::PathBuf::from(path);
+    let name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_string)
+        .ok_or("la ruta no termina en un nombre de archivo")?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|err| format!("no se puede abrir el archivo: {err}"))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|err| format!("no se puede leer el archivo: {err}"))?;
+    if !meta.is_file() {
+        return Err("la ruta no es un archivo".into());
+    }
+    let size = meta.len();
+
+    // El par tiene que estar pareado y con sesión abierta: a uno sin parear no se
+    // le ofrece nada, igual que la recepción sólo acepta de pares pareados. De la
+    // sesión se saca la huella fijada para comprobar el cert que presente al
+    // conectarse al puerto de carga.
+    let (fingerprint, identity) = {
+        let guard = state.lock().await;
+        let ch = guard.channel.as_ref().ok_or("el canal no está activo")?;
+        let session = ch
+            .sessions
+            .get(device_id)
+            .filter(|session| session.paired)
+            .ok_or("no hay un par pareado y conectado con ese id")?;
+        (session.fingerprint.clone(), ch.identity.clone())
+    };
+
+    // Un permiso del mismo semáforo que la recepción acota las transferencias en
+    // vuelo. Se toma antes de abrir el puerto y la tarea lo sostiene hasta terminar.
+    let permit = file_transfer_permit(state)
+        .await
+        .ok_or("hay demasiadas transferencias en curso")?;
+
+    // Puerto TLS de carga, con el mismo config de servidor que el control (presenta
+    // nuestra identidad y exige el cert del cliente). Efímero: uno por envío.
+    let server_cfg = transport::server_config(&identity)
+        .map_err(|err| format!("configuración TLS de carga inválida: {err}"))?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind(("0.0.0.0", 0))
+        .await
+        .map_err(|err| format!("no se pudo abrir el puerto de carga: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("no se pudo leer el puerto de carga: {err}"))?
+        .port();
+
+    let id = format!(
+        "send-{}-{}",
+        std::process::id(),
+        NEXT_SEND_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let offer = pure::build_outgoing_offer(id.clone(), &name, size, port)
+        .ok_or("el archivo no se puede ofrecer (vacío o más grande que el tope)")?;
+
+    // Anunciar el archivo por la sesión de control, re-chequeando el pareo bajo el
+    // mismo candado: entre que se leyó la huella y acá el par pudo desaparear
+    // (`Unpair` deja la sesión pero pone `paired = false`), y `send_to` sólo mira
+    // que la sesión exista. Sin este re-chequeo el archivo se serviría a un par
+    // recién desapareado. Si ya no está pareado (o no hay sesión), se corta acá: el
+    // listener y el permiso se sueltan sin spawnear nada.
+    {
+        let guard = state.lock().await;
+        let ch = guard.channel.as_ref().ok_or("el canal no está activo")?;
+        let session = ch
+            .sessions
+            .get(device_id)
+            .filter(|session| session.paired)
+            .ok_or("el par se desapareó mientras se preparaba el envío")?;
+        if session
+            .outbound
+            .send(Outbound::Send(Message::FileOffer(offer)))
+            .is_err()
+        {
+            return Err("no se pudo avisar al par del archivo".into());
+        }
+    }
+
+    Ok(PreparedSend {
+        listener,
+        acceptor,
+        file,
+        size,
+        fingerprint,
+        permit,
+        id,
+    })
+}
+
+/// Sirve un archivo saliente: espera a que el par se conecte al puerto de carga,
+/// le manda los bytes emitiendo progreso, y al terminar emite el resultado por
+/// D-Bus. Corre en su propia tarea para no bloquear a quien llamó `send_file`.
+#[allow(clippy::too_many_arguments)]
+async fn serve_file(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    mut file: tokio::fs::File,
+    size: u64,
+    expected_fingerprint: String,
+    // El permiso del semáforo de transferencias: se sostiene mientras dura el envío
+    // y se suelta al terminar la tarea.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    device_id: String,
+    id: String,
+    connection: zbus::Connection,
+) {
+    // El progreso va por un canal: la tarea que sirve lo empuja (sin `await` a
+    // D-Bus en medio del copiado) y un emisor aparte lo convierte en señales.
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<u64>();
+    let emitter = {
+        let connection = connection.clone();
+        let device_id = device_id.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            while let Some(sent) = progress_rx.recv().await {
+                emit_file_send_progress(&connection, &device_id, &id, sent, size).await;
+            }
+        })
+    };
+
+    let result = serve_file_once(
+        &listener,
+        &acceptor,
+        &mut file,
+        size,
+        &expected_fingerprint,
+        &progress_tx,
+    )
+    .await;
+
+    // Cerrar el canal de progreso para que el emisor termine antes de la señal de
+    // fin, y que ésta llegue después del último progreso.
+    drop(progress_tx);
+    let _ = emitter.await;
+
+    match result {
+        Ok(()) => {
+            info!(%device_id, %id, "archivo enviado");
+            emit_file_send_finished(&connection, &device_id, &id, true, "").await;
+        }
+        Err(err) => {
+            debug!(%device_id, %id, %err, "no se pudo enviar el archivo");
+            emit_file_send_finished(&connection, &device_id, &id, false, &err).await;
+        }
+    }
+}
+
+/// Acepta una conexión al puerto de carga, comprueba que el par presente la misma
+/// huella fijada, y le manda exactamente `size` bytes del archivo ya abierto.
+///
+/// El pinning es simétrico al de [`download_file`]: el verificador de TLS acepta
+/// cualquier certificado (no hay CA), así que acá se cierra comparando la huella
+/// presentada contra la fijada del par. Un atacante que gane la carrera al puerto
+/// no recibe el archivo. El archivo viene **ya abierto** desde `send_file` (su
+/// descriptor), no se reabre por ruta: así un symlink plantado en la ventana de
+/// espera no desvía el envío a otro archivo, y un archivo ilegible ya falló
+/// sincrónicamente al pedir el envío. `None` del progreso lo maneja
+/// [`stream_file_to_peer`].
+async fn serve_file_once(
+    listener: &TcpListener,
+    acceptor: &TlsAcceptor,
+    file: &mut tokio::fs::File,
+    size: u64,
+    expected_fingerprint: &str,
+    progress: &mpsc::UnboundedSender<u64>,
+) -> Result<(), String> {
+    let (tcp, _addr) = timeout(SEND_ACCEPT_TIMEOUT, listener.accept())
+        .await
+        .map_err(|_| "el par no se conectó al puerto de carga a tiempo".to_string())?
+        .map_err(|err| format!("no se pudo aceptar la conexión de carga: {err}"))?;
+    let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+        .await
+        .map_err(|_| "el par no completó el TLS de carga a tiempo".to_string())?
+        .map_err(|err| format!("handshake de carga fallido: {err}"))?;
+
+    let presented = {
+        let (_, server_conn) = tls.get_ref();
+        peer_fingerprint(server_conn.peer_certificates())
+    };
+    match presented {
+        Some(fp) if pure::fingerprints_equal(&fp, expected_fingerprint) => {}
+        _ => return Err("el par presentó otro certificado que el fijado".into()),
+    }
+
+    stream_file_to_peer(file, &mut tls, size, progress).await?;
+    // Cerrar el lado de escritura para que el receptor vea el fin tras los `size`
+    // bytes (es lo que su `write_payload` espera para cerrar bien). Con plazo: un
+    // par que dejó de leer con el buffer de envío lleno colgaría el `shutdown` para
+    // siempre, reteniendo el permiso y sin emitir nunca el fin. El payload ya se
+    // escribió y vació; pasado el plazo, se da por cerrado igual.
+    let _ = timeout(WRITE_TIMEOUT, tls.shutdown()).await;
+    Ok(())
+}
+
+/// Manda exactamente `size` bytes del archivo por el stream, en trozos para no
+/// cargarlo entero en memoria, empujando el total enviado por `progress` cada
+/// [`PROGRESS_STEP`] y al terminar. Simétrico a [`write_payload`] (la recepción).
+/// Falla si el archivo se acorta (menos bytes de los anunciados) o si la escritura
+/// al par se corta o se cuelga ([`WRITE_TIMEOUT`]): una desconexión a mitad deja
+/// esta transferencia en error, sin tocar nada más.
+async fn stream_file_to_peer<W>(
+    file: &mut tokio::fs::File,
+    writer: &mut W,
+    size: u64,
+    progress: &mpsc::UnboundedSender<u64>,
+) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut sent = 0u64;
+    let mut last_reported = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    while sent < size {
+        let want = (size - sent).min(buf.len() as u64) as usize;
+        let n = file
+            .read(&mut buf[..want])
+            .await
+            .map_err(|err| format!("no se pudo leer el archivo: {err}"))?;
+        if n == 0 {
+            return Err("el archivo se acortó durante el envío".into());
+        }
+        match timeout(WRITE_TIMEOUT, writer.write_all(&buf[..n])).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(format!("el par se desconectó durante el envío: {err}")),
+            Err(_) => return Err("el envío no avanzó a tiempo".into()),
+        }
+        sent += n as u64;
+        if sent - last_reported >= PROGRESS_STEP || sent == size {
+            last_reported = sent;
+            let _ = progress.send(sent);
+        }
+    }
+    match timeout(WRITE_TIMEOUT, writer.flush()).await {
+        Ok(Ok(())) => {
+            // Un archivo vacío no entra al bucle, así que el progreso final (0 de 0)
+            // no se emitió arriba: se emite acá, **después** de vaciar bien, para no
+            // anunciar el 100% si el flush falla. Para un archivo no vacío el bucle
+            // ya mandó `sent == size` y esto no dispara.
+            if size == 0 {
+                let _ = progress.send(0);
+            }
+            Ok(())
+        }
+        Ok(Err(err)) => Err(format!("no se pudo vaciar el envío al par: {err}")),
+        Err(_) => Err("el envío no se vació a tiempo".into()),
+    }
 }
 
 /// Hace avanzar la máquina de pareo de una sesión con un evento y guarda el
@@ -1931,6 +2279,42 @@ async fn emit_file_received(connection: &zbus::Connection, name: &str, path: &st
     let _ = crate::ConnectService::file_received(&emitter, name, path).await;
 }
 
+/// Emite el progreso de un envío saliente: cuántos bytes de `total` se le
+/// mandaron ya al par. El panel la casa con el `id` que devolvió `send_file`.
+async fn emit_file_send_progress(
+    connection: &zbus::Connection,
+    device_id: &str,
+    id: &str,
+    sent: u64,
+    total: u64,
+) {
+    let Ok(emitter) =
+        zbus::object_server::SignalEmitter::new(connection, vasak_connect_protocol::SERVICE_PATH)
+    else {
+        return;
+    };
+    let _ = crate::ConnectService::file_send_progress(&emitter, device_id, id, sent, total).await;
+}
+
+/// Emite el fin de un envío saliente: `ok` si se mandó todo el archivo, o `ok`
+/// falso con el motivo en `error` (el par no se conectó, presentó otra huella, o
+/// se cortó la transferencia). Es la autoridad para la UI; el `FileResult` del par
+/// es informativo.
+async fn emit_file_send_finished(
+    connection: &zbus::Connection,
+    device_id: &str,
+    id: &str,
+    ok: bool,
+    error: &str,
+) {
+    let Ok(emitter) =
+        zbus::object_server::SignalEmitter::new(connection, vasak_connect_protocol::SERVICE_PATH)
+    else {
+        return;
+    };
+    let _ = crate::ConnectService::file_send_finished(&emitter, device_id, id, ok, error).await;
+}
+
 /// Manda el texto copiado en el escritorio a cada par pareado y conectado.
 /// Devuelve a cuántos llegó. Lo llama el escritorio por D-Bus cuando cambia el
 /// portapapeles local.
@@ -2003,6 +2387,7 @@ mod tests {
             commands,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             last_pair_prompt: None,
+            connection: None,
         }
     }
 
@@ -2439,5 +2824,349 @@ mod tests {
     #[test]
     fn el_runtime_arranca_sin_aviso_de_pareo_registrado() {
         assert!(runtime(vec![]).last_pair_prompt.is_none());
+    }
+
+    /// Levanta el lado que envía (el escritorio) en loopback: devuelve el puerto y
+    /// la tarea de `serve_file_once`, que espera la huella del cliente que disca.
+    async fn spawn_sender(
+        server: &Identity,
+        path: std::path::PathBuf,
+        size: u64,
+        client_fingerprint: String,
+        progress: mpsc::UnboundedSender<u64>,
+    ) -> (u16, tokio::task::JoinHandle<Result<(), String>>) {
+        let acceptor = TlsAcceptor::from(Arc::new(transport::server_config(server).unwrap()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut file = tokio::fs::File::open(&path).await.unwrap();
+            serve_file_once(
+                &listener,
+                &acceptor,
+                &mut file,
+                size,
+                &client_fingerprint,
+                &progress,
+            )
+            .await
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn un_archivo_enviado_llega_igual_y_con_progreso_creciente_hasta_el_total() {
+        let _env = ENV_LOCK.lock().await;
+        let (cfg, downloads) = redirect_downloads();
+        let src_dir = scratch_dir("origen");
+        // 2,5 MiB + 7 bytes: cruza PROGRESS_STEP dos veces y termina en un trozo corto.
+        let body: Vec<u8> = (0..(5 * 512 * 1024 + 7)).map(|i| (i % 251) as u8).collect();
+        let path = src_dir.join("foto.jpg");
+        std::fs::write(&path, &body).unwrap();
+        let size = body.len() as u64;
+
+        let desktop = real_identity();
+        let phone = real_identity();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Cada lado fija la huella del otro.
+        let (port, sender) =
+            spawn_sender(&desktop, path, size, phone.fingerprint.clone(), tx).await;
+        let phone_fp = desktop.fingerprint.clone();
+        let phone_state = state_with_identity(phone);
+        let loopback: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+
+        let got = download_file(
+            &offer(port, size),
+            "foto.jpg",
+            loopback,
+            &phone_fp,
+            &phone_state,
+        )
+        .await
+        .expect("la recepción debe completarse");
+        sender.await.unwrap().expect("el envío debe completarse");
+
+        assert_eq!(std::fs::read(&got).unwrap(), body, "bytes idénticos");
+        let mut seen = Vec::new();
+        while let Ok(v) = rx.try_recv() {
+            seen.push(v);
+        }
+        assert!(seen.len() >= 3, "progreso intermedio y final: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "monótono: {seen:?}");
+        assert_eq!(*seen.last().unwrap(), size);
+
+        for d in [&cfg, &downloads, &src_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[tokio::test]
+    async fn el_envio_con_otra_huella_del_cliente_no_manda_ningun_byte() {
+        let src_dir = scratch_dir("origen-huella");
+        let path = src_dir.join("secreto.txt");
+        std::fs::write(&path, b"contenido privado").unwrap();
+        let desktop = real_identity();
+        let loopback: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+
+        // Control: con la huella correcta, el mismo cliente sí recibe el archivo.
+        let phone = real_identity();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (port, ok) =
+            spawn_sender(&desktop, path.clone(), 17, phone.fingerprint.clone(), tx).await;
+        let mut tls = dial_raw(&phone, loopback, port).await;
+        let mut got = Vec::new();
+        tls.read_to_end(&mut got).await.unwrap();
+        ok.await.unwrap().expect("con la huella fijada se sirve");
+        assert_eq!(got, b"contenido privado");
+
+        // Impostor: otra identidad; el escritorio espera la huella del teléfono real.
+        let real_phone = real_identity();
+        let impostor = real_identity();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (port, bad) =
+            spawn_sender(&desktop, path, 17, real_phone.fingerprint.clone(), tx).await;
+        let mut tls = dial_raw(&impostor, loopback, port).await;
+        let mut got = Vec::new();
+        let _ = tls.read_to_end(&mut got).await;
+        let res = bad.await.unwrap();
+
+        assert!(res.is_err(), "otra huella debe cortar el envío: {res:?}");
+        assert!(got.is_empty(), "no debe llegar ningún byte: {got:?}");
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    /// Disca el puerto de carga como `identity` (TLS mutuo, sin pinning del servidor).
+    async fn dial_raw(
+        identity: &Identity,
+        ip: IpAddr,
+        port: u16,
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let cfg = transport::client_config(identity).unwrap();
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let name = rustls_pki_types::ServerName::try_from("vasak-connect")
+            .unwrap()
+            .to_owned();
+        let tcp = TcpStream::connect(SocketAddr::new(ip, port)).await.unwrap();
+        connector.connect(name, tcp).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn un_archivo_que_se_acorta_corta_el_envio_con_error() {
+        let dir = scratch_dir("acortado");
+        let path = dir.join("corto.bin");
+        std::fs::write(&path, b"12345").unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let (mut w, mut r) = tokio::io::duplex(64 * 1024);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Se anunciaron 10 bytes pero el archivo sólo tiene 5.
+        let res = stream_file_to_peer(&mut file, &mut w, 10, &tx).await;
+        drop(w);
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).await.unwrap();
+
+        assert!(res.is_err(), "debe fallar si el archivo se acortó: {res:?}");
+        assert_eq!(got, b"12345");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn el_envio_se_corta_con_error_si_el_par_cierra_la_conexion() {
+        let dir = scratch_dir("par-cierra");
+        let path = dir.join("grande.bin");
+        std::fs::write(&path, vec![1u8; 256 * 1024]).unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        // El lector se cierra antes de leer: la escritura falla.
+        let (mut w, r) = tokio::io::duplex(1024);
+        drop(r);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let res = stream_file_to_peer(&mut file, &mut w, 256 * 1024, &tx).await;
+
+        assert!(
+            res.is_err(),
+            "una desconexión deja la transferencia en error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn state_with_session(
+        paired: bool,
+    ) -> (Arc<Mutex<State>>, mpsc::UnboundedReceiver<Outbound>) {
+        let state = state_with_identity(real_identity());
+        let (mut s, rx) = session(paired, 1);
+        s.fingerprint = "AA:BB".into();
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .insert("par".into(), s);
+        (state, rx)
+    }
+
+    #[tokio::test]
+    async fn preparar_un_envio_de_una_ruta_inexistente_falla_sin_avisar_al_par() {
+        let (state, mut rx) = state_with_session(true).await;
+        let res = prepare_send(&state, "par", "/no/existe/nada.bin").await;
+        assert!(res.is_err());
+        assert!(rx.try_recv().is_err(), "no se encola ninguna oferta");
+    }
+
+    #[tokio::test]
+    async fn preparar_un_envio_de_un_directorio_falla_porque_no_es_un_archivo() {
+        let dir = scratch_dir("dir-envio");
+        let (state, mut rx) = state_with_session(true).await;
+        let err = prepare_send(&state, "par", dir.to_str().unwrap())
+            .await
+            .err()
+            .expect("un directorio no se envía");
+        assert_eq!(err, "la ruta no es un archivo");
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preparar_un_envio_a_un_par_sin_parear_o_inexistente_falla_sin_encolar() {
+        let dir = scratch_dir("sin-parear");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"hola").unwrap();
+        let (state, mut rx) = state_with_session(false).await;
+        assert!(prepare_send(&state, "par", path.to_str().unwrap())
+            .await
+            .is_err());
+        assert!(prepare_send(&state, "otro", path.to_str().unwrap())
+            .await
+            .is_err());
+        assert!(rx.try_recv().is_err(), "no se encola ninguna oferta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preparar_un_envio_sin_permisos_de_lectura_falla_sincronicamente() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("sin-permiso");
+        let path = dir.join("cerrado.txt");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignora los bits de permiso: ahí no hay nada que comprobar.
+        if std::fs::File::open(&path).is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (state, mut rx) = state_with_session(true).await;
+        assert!(prepare_send(&state, "par", path.to_str().unwrap())
+            .await
+            .is_err());
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preparar_un_envio_valido_anuncia_la_oferta_con_nombre_tamano_y_puerto() {
+        let dir = scratch_dir("envio-ok");
+        let path = dir.join("foto.jpg");
+        std::fs::write(&path, b"hola mundo").unwrap();
+        let (state, mut rx) = state_with_session(true).await;
+
+        let prepared = prepare_send(&state, "par", path.to_str().unwrap())
+            .await
+            .expect("un archivo real a un par pareado se prepara");
+
+        assert!(prepared.id.starts_with("send-"));
+        assert_eq!(prepared.size, 10);
+        assert_eq!(prepared.fingerprint, "AA:BB");
+        match rx.try_recv().expect("la oferta se encoló") {
+            Outbound::Send(Message::FileOffer(o)) => {
+                assert_eq!(o.name, "foto.jpg");
+                assert_eq!(o.size, 10);
+                assert_ne!(o.payload_port, 0);
+                assert_eq!(
+                    o.payload_port,
+                    prepared.listener.local_addr().unwrap().port()
+                );
+                assert_eq!(o.id, prepared.id);
+            }
+            _ => panic!("se esperaba un FileOffer"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn un_archivo_vacio_se_envia_y_emite_un_unico_progreso_en_cero() {
+        let _env = ENV_LOCK.lock().await;
+        let (cfg, downloads) = redirect_downloads();
+        let src_dir = scratch_dir("vacio");
+        let path = src_dir.join("vacio.txt");
+        std::fs::write(&path, b"").unwrap();
+        let desktop = real_identity();
+        let phone = real_identity();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (port, sender) = spawn_sender(&desktop, path, 0, phone.fingerprint.clone(), tx).await;
+        let phone_fp = desktop.fingerprint.clone();
+        let phone_state = state_with_identity(phone);
+        let loopback: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+
+        let got = download_file(
+            &offer(port, 0),
+            "vacio.txt",
+            loopback,
+            &phone_fp,
+            &phone_state,
+        )
+        .await
+        .expect("la recepción de un vacío debe completarse");
+        sender
+            .await
+            .unwrap()
+            .expect("el envío de un vacío termina bien");
+
+        assert_eq!(std::fs::read(&got).unwrap(), b"");
+        assert_eq!(rx.try_recv(), Ok(0), "un único progreso final en cero");
+        assert!(rx.try_recv().is_err());
+        for d in [&cfg, &downloads, &src_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// Escritor que acepta todo pero cuyo `flush` siempre falla.
+    struct FlushFalla;
+
+    impl tokio::io::AsyncWrite for FlushFalla {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("flush roto")))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn un_flush_fallido_de_un_archivo_vacio_no_emite_progreso() {
+        let dir = scratch_dir("flush-falla");
+        let path = dir.join("vacio.txt");
+        std::fs::write(&path, b"").unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let res = stream_file_to_peer(&mut file, &mut FlushFalla, 0, &tx).await;
+
+        assert!(res.is_err(), "el flush roto debe ser error: {res:?}");
+        assert!(rx.try_recv().is_err(), "no se anuncia un 100% falso");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
