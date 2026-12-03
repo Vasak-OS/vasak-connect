@@ -1437,7 +1437,7 @@ async fn prepare_send(
     let path = std::path::PathBuf::from(path);
     let name = path
         .file_name()
-        .and_then(|n| n.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .map(str::to_string)
         .ok_or("la ruta no termina en un nombre de archivo")?;
     let file = tokio::fs::File::open(&path)
