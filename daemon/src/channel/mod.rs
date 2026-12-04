@@ -32,7 +32,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::FramedRead;
 use tracing::{debug, info, warn};
 use vasak_connect_protocol::wire::{
-    BatteryStatus, DeviceKind, FileOffer, Message, PeerInfo, PROTOCOL_VERSION,
+    BatteryStatus, DeviceKind, FileOffer, MediaAction, Message, PeerInfo, PROTOCOL_VERSION,
 };
 
 use crate::{notify, State};
@@ -816,18 +816,16 @@ where
 /// `own_fingerprint` es la huella propia y `fingerprint` la del par en esta
 /// sesión; con las dos se deriva el SAS del pareo, atándolo a los dos
 /// certificados que se van a fijar.
+/// ¿Mostrar ahora un aviso de pareo entrante? Se agrupa a uno por
+/// [`PAIR_PROMPT_COOLDOWN`] para que un par no pareado no tape el área de avisos.
+fn allow_pair_prompt(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|previous| now.duration_since(previous) >= PAIR_PROMPT_COOLDOWN)
+}
+
 // Son muchos parámetros, pero cada uno es un dato distinto que el despacho de un
 // mensaje necesita (quién, con qué huellas, por dónde contestar y a dónde emitir);
 // juntarlos en una estructura sólo para la cuenta no lo haría más claro.
 #[allow(clippy::too_many_arguments)]
-/// ¿Mostrar ahora un aviso de pareo entrante? Se agrupa a uno por
-/// [`PAIR_PROMPT_COOLDOWN`] para que un par no pareado no tape el área de avisos.
-fn allow_pair_prompt(last: Option<Instant>, now: Instant) -> bool {
-    last.map_or(true, |previous| {
-        now.duration_since(previous) >= PAIR_PROMPT_COOLDOWN
-    })
-}
-
 async fn handle_message<W>(
     message: Message,
     device_id: &str,
@@ -1021,6 +1019,18 @@ where
             let paired = session_paired(state, device_id).await;
             if let Some(text) = pure::accept_incoming_clipboard(paired, text) {
                 emit_clipboard_received(connection, &text).await;
+            }
+            true
+        }
+        Message::MediaControl { action } => {
+            // Sólo de un par pareado: controlar el reproductor del escritorio
+            // desde un aparato sin parear es dejar que cualquiera en la red maneje
+            // la música. La puerta de confianza es pura
+            // ([`pure::decide_incoming_media`]); acá sólo se actúa sobre su
+            // decisión, aplicando la acción por D-Bus de sesión.
+            let paired = session_paired(state, device_id).await;
+            if pure::decide_incoming_media(paired) {
+                apply_media_control(connection, action).await;
             }
             true
         }
@@ -2265,6 +2275,95 @@ async fn emit_clipboard_received(connection: &zbus::Connection, text: &str) {
         return;
     };
     let _ = crate::ConnectService::clipboard_received(&emitter, text).await;
+}
+
+/// Aplica una acción de control de reproducción sobre el reproductor MPRIS activo
+/// del escritorio.
+///
+/// Best-effort: si no hay bus, no hay reproductores o la llamada falla, se
+/// registra y se sigue —un teléfono pareado no debe poder tumbar el daemon
+/// pidiendo pausa—. El daemon atiende en el bus de **sesión**, que es donde viven
+/// los reproductores (`org.mpris.MediaPlayer2.*`). Qué método llamar y a qué
+/// reproductor son decisiones puras ([`pure::mpris_method`],
+/// [`pure::choose_mpris_target`]); acá sólo se hace la llamada.
+async fn apply_media_control(connection: &zbus::Connection, action: MediaAction) {
+    let players = match mpris_players(connection).await {
+        Ok(players) => players,
+        Err(err) => {
+            debug!(error = %err, "no se pudieron listar los reproductores MPRIS");
+            return;
+        }
+    };
+    let Some(target) = pure::choose_mpris_target(&players) else {
+        debug!("ningún reproductor MPRIS activo para la acción de control");
+        return;
+    };
+    let method = pure::mpris_method(action);
+    if let Err(err) = connection
+        .call_method(
+            Some(target),
+            "/org/mpris/MediaPlayer2",
+            Some("org.mpris.MediaPlayer2.Player"),
+            method,
+            &(),
+        )
+        .await
+    {
+        debug!(error = %err, target, method, "la acción de control de reproducción falló");
+    }
+}
+
+/// Lista los reproductores MPRIS del bus de sesión con su estado de reproducción.
+///
+/// Un nombre que no contesta su `PlaybackStatus` se toma como "no sonando" en vez
+/// de descartarlo: igual se lo puede controlar (p. ej. un `PlayPause` que reanuda).
+async fn mpris_players(
+    connection: &zbus::Connection,
+) -> Result<Vec<pure::MprisPlayer>, zbus::Error> {
+    let reply = connection
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "ListNames",
+            &(),
+        )
+        .await?;
+    let names: Vec<String> = reply.body().deserialize()?;
+    let mut players = Vec::new();
+    for name in names {
+        if !name.starts_with("org.mpris.MediaPlayer2.") {
+            continue;
+        }
+        let playing = mpris_is_playing(connection, &name).await;
+        players.push(pure::MprisPlayer { name, playing });
+    }
+    Ok(players)
+}
+
+/// Si un reproductor MPRIS está sonando, leyendo su `PlaybackStatus`. Cualquier
+/// error (no contesta, propiedad ausente, tipo inesperado) se toma como "no
+/// sonando": es sólo una pista para elegir a cuál mandarle la acción, no una
+/// decisión de seguridad.
+async fn mpris_is_playing(connection: &zbus::Connection, name: &str) -> bool {
+    let status = connection
+        .call_method(
+            Some(name),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
+        )
+        .await
+        .ok()
+        .and_then(|reply| {
+            reply
+                .body()
+                .deserialize::<zbus::zvariant::OwnedValue>()
+                .ok()
+        })
+        .and_then(|value| String::try_from(value).ok());
+    status.as_deref() == Some("Playing")
 }
 
 /// Emite la señal de que un par pareado envió un archivo, ya recibido y guardado.
