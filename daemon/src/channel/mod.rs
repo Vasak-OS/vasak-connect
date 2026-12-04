@@ -124,6 +124,13 @@ const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
 /// libera el puerto y el permiso en vez de dejarlos tomados para siempre.
 const SEND_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Plazo de cada llamada D-Bus del control de reproducción. El brazo de
+/// `MediaControl` se `await`ea dentro del bucle de la sesión, así que un
+/// reproductor MPRIS que posee su nombre pero deja de contestar colgaría el
+/// keepalive y el cierre de esa sesión. Con techo, la llamada falla sola y la
+/// sesión sigue; corto, porque contestar un control de transporte es inmediato.
+const MPRIS_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Cada cuántos bytes servidos se emite una señal de progreso. Emitir por cada
 /// trozo de 64 KiB haría decenas de miles de señales para un archivo grande; un
 /// escalón de 1 MiB basta para una barra fluida sin inundar D-Bus. El progreso
@@ -2285,51 +2292,60 @@ async fn emit_clipboard_received(connection: &zbus::Connection, text: &str) {
 /// pidiendo pausa—. El daemon atiende en el bus de **sesión**, que es donde viven
 /// los reproductores (`org.mpris.MediaPlayer2.*`). Qué método llamar y a qué
 /// reproductor son decisiones puras ([`pure::mpris_method`],
-/// [`pure::choose_mpris_target`]); acá sólo se hace la llamada.
+/// [`pure::choose_mpris_target`]); acá sólo se hace la llamada, con un plazo
+/// ([`MPRIS_CALL_TIMEOUT`]) para que un reproductor colgado no trabe la sesión.
 async fn apply_media_control(connection: &zbus::Connection, action: MediaAction) {
-    let players = match mpris_players(connection).await {
-        Ok(players) => players,
-        Err(err) => {
-            debug!(error = %err, "no se pudieron listar los reproductores MPRIS");
-            return;
-        }
-    };
+    let players = mpris_players(connection).await;
     let Some(target) = pure::choose_mpris_target(&players) else {
         debug!("ningún reproductor MPRIS activo para la acción de control");
         return;
     };
     let method = pure::mpris_method(action);
-    if let Err(err) = connection
-        .call_method(
-            Some(target),
-            "/org/mpris/MediaPlayer2",
-            Some("org.mpris.MediaPlayer2.Player"),
-            method,
-            &(),
-        )
-        .await
-    {
-        debug!(error = %err, target, method, "la acción de control de reproducción falló");
+    let call = connection.call_method(
+        Some(target),
+        "/org/mpris/MediaPlayer2",
+        Some("org.mpris.MediaPlayer2.Player"),
+        method,
+        &(),
+    );
+    match timeout(MPRIS_CALL_TIMEOUT, call).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            debug!(error = %err, target, method, "la acción de control de reproducción falló")
+        }
+        Err(_) => debug!(
+            target,
+            method, "el reproductor no contestó la acción a tiempo"
+        ),
     }
 }
 
 /// Lista los reproductores MPRIS del bus de sesión con su estado de reproducción.
 ///
-/// Un nombre que no contesta su `PlaybackStatus` se toma como "no sonando" en vez
-/// de descartarlo: igual se lo puede controlar (p. ej. un `PlayPause` que reanuda).
-async fn mpris_players(
-    connection: &zbus::Connection,
-) -> Result<Vec<pure::MprisPlayer>, zbus::Error> {
-    let reply = connection
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "ListNames",
-            &(),
-        )
-        .await?;
-    let names: Vec<String> = reply.body().deserialize()?;
+/// Best-effort: ante cualquier fallo o demora (`ListNames` no contesta a tiempo,
+/// tipo inesperado) devuelve lo que haya —vaciando la lista si hace falta— en vez
+/// de un error; sin reproductores no hay nada que controlar. Un nombre que no
+/// contesta su `PlaybackStatus` se toma como "no sonando" en vez de descartarlo:
+/// igual se lo puede controlar (p. ej. un `PlayPause` que reanuda).
+async fn mpris_players(connection: &zbus::Connection) -> Vec<pure::MprisPlayer> {
+    let call = connection.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "ListNames",
+        &(),
+    );
+    let names: Vec<String> = match timeout(MPRIS_CALL_TIMEOUT, call).await {
+        Ok(Ok(reply)) => reply.body().deserialize().unwrap_or_default(),
+        Ok(Err(err)) => {
+            debug!(error = %err, "no se pudieron listar los reproductores MPRIS");
+            return Vec::new();
+        }
+        Err(_) => {
+            debug!("el bus no contestó la lista de reproductores a tiempo");
+            return Vec::new();
+        }
+    };
     let mut players = Vec::new();
     for name in names {
         if !name.starts_with("org.mpris.MediaPlayer2.") {
@@ -2338,24 +2354,26 @@ async fn mpris_players(
         let playing = mpris_is_playing(connection, &name).await;
         players.push(pure::MprisPlayer { name, playing });
     }
-    Ok(players)
+    players
 }
 
 /// Si un reproductor MPRIS está sonando, leyendo su `PlaybackStatus`. Cualquier
-/// error (no contesta, propiedad ausente, tipo inesperado) se toma como "no
-/// sonando": es sólo una pista para elegir a cuál mandarle la acción, no una
-/// decisión de seguridad.
+/// error o demora (no contesta a tiempo, propiedad ausente, tipo inesperado) se
+/// toma como "no sonando": es sólo una pista para elegir a cuál mandarle la
+/// acción, no una decisión de seguridad. El plazo evita que un reproductor
+/// colgado trabe la enumeración —y con ella la sesión que la disparó—.
 async fn mpris_is_playing(connection: &zbus::Connection, name: &str) -> bool {
-    let status = connection
-        .call_method(
-            Some(name),
-            "/org/mpris/MediaPlayer2",
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
-        )
+    let call = connection.call_method(
+        Some(name),
+        "/org/mpris/MediaPlayer2",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
+    );
+    let status = timeout(MPRIS_CALL_TIMEOUT, call)
         .await
         .ok()
+        .and_then(|reply| reply.ok())
         .and_then(|reply| {
             reply
                 .body()
