@@ -118,6 +118,14 @@ const PAYLOAD_TRAILER_GRACE: Duration = Duration::from_secs(3);
 /// de encolarse.
 const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
 
+/// Tope de autorizaciones de energía en vuelo a la vez. Cada acción de energía se
+/// resuelve en su propia tarea (para no frenar el bucle de recepción mientras se
+/// consulta el permiso), y sin tope un par pareado podría disparar una ráfaga de
+/// tareas —y de diálogos de permiso a la vez—. Con una sola a la vez basta:
+/// suspender/bloquear es raro y de cara a la persona; una acción de más mientras
+/// hay otra en curso se descarta en vez de encolarse.
+const MAX_CONCURRENT_POWER_CONTROLS: usize = 1;
+
 /// Cuánto se espera a que el par se conecte al puerto de carga de un envío antes
 /// de darlo por fallido. Un par pareado disca apenas recibe el `FileOffer` (como
 /// hace la recepción de este lado), así que es un plazo generoso, no la demora
@@ -211,6 +219,11 @@ pub struct ChannelRuntime {
     /// [`MAX_CONCURRENT_FILE_TRANSFERS`]). Cada recepción toma un permiso antes de
     /// spawnear y lo suelta al terminar.
     file_transfers: Arc<Semaphore>,
+    /// Acota las autorizaciones de energía en vuelo (ver
+    /// [`MAX_CONCURRENT_POWER_CONTROLS`]). El brazo de `PowerControl` toma un
+    /// permiso antes de spawnear la tarea de autorización, y ésta lo sostiene
+    /// hasta terminar.
+    power_controls: Arc<Semaphore>,
     /// Cuándo se mostró el último aviso de pareo entrante. Global a propósito: un
     /// par sin parear puede disparar el handshake a repetición y ciclar certs para
     /// reaparecer como sesiones nuevas, así que el throttle no puede ser por par.
@@ -407,6 +420,7 @@ pub async fn run(connection: zbus::Connection, state: Arc<Mutex<State>>) {
             sessions: HashMap::new(),
             commands: command_tx,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
+            power_controls: Arc::new(Semaphore::new(MAX_CONCURRENT_POWER_CONTROLS)),
             last_pair_prompt: None,
             connection: Some(connection.clone()),
         });
@@ -1063,13 +1077,22 @@ where
             // el par pudo desparearse (TOCTOU). El chequeo de acá es sólo un
             // filtro rápido para no spawnear por un aparato sin parear.
             if session_paired(state, device_id).await {
-                tokio::spawn(authorize_and_apply_power(
-                    action,
-                    pure::sanitize_peer_name(&peer.name),
-                    device_id.to_string(),
-                    session_id,
-                    state.clone(),
-                ));
+                // Un permiso del semáforo de energía acota las autorizaciones en
+                // vuelo: sin él un par pareado podría abrir una ráfaga de tareas y
+                // de diálogos de permiso. Sin permiso se descarta en vez de
+                // encolar; la tarea lo sostiene hasta terminar.
+                if let Some(permit) = power_control_permit(state).await {
+                    tokio::spawn(authorize_and_apply_power(
+                        action,
+                        pure::sanitize_peer_name(&peer.name),
+                        device_id.to_string(),
+                        session_id,
+                        state.clone(),
+                        permit,
+                    ));
+                } else {
+                    debug!(%device_id, "ya hay una acción de energía en curso: se descarta");
+                }
             }
             true
         }
@@ -1219,6 +1242,17 @@ async fn file_transfer_permit(
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {
     let guard = state.lock().await;
     let semaphore = guard.channel.as_ref()?.file_transfers.clone();
+    semaphore.try_acquire_owned().ok()
+}
+
+/// Toma un permiso del semáforo de autorizaciones de energía, o `None` si ya hay
+/// una en curso ([`MAX_CONCURRENT_POWER_CONTROLS`]) o no hay canal. No espera: una
+/// acción de energía de más se descarta en vez de encolarse.
+async fn power_control_permit(
+    state: &Arc<Mutex<State>>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let guard = state.lock().await;
+    let semaphore = guard.channel.as_ref()?.power_controls.clone();
     semaphore.try_acquire_owned().ok()
 }
 
@@ -2247,36 +2281,50 @@ pub async fn unpair_peer(
     connection: &zbus::Connection,
     device_id: &str,
 ) -> Result<bool, String> {
-    let removed = {
-        let mut guard = state.lock().await;
-        // Se copia la entrada antes de tocarla, para poder restaurarla si no se
-        // puede guardar.
-        let Some(previous) = guard.registry.paired_peer(device_id).cloned() else {
-            return Ok(false);
-        };
-        guard.registry.unpin_peer(device_id);
-        if let Err(err) = guard.registry.save() {
-            // No se guardó: el desapareo no es durable, así que se restaura el par
-            // en memoria para que el estado vivo y el disco digan lo mismo, y se
-            // avisa para poder reintentar.
-            guard.registry.pin_peer(
-                device_id,
-                &previous.model,
-                &previous.fingerprint,
-                &crate::now_iso8601(),
-            );
-            return Err(format!("no se pudo guardar el desapareo: {err}"));
-        }
-        if let Some(ch) = guard.channel.as_ref() {
-            ch.send_to(device_id, Message::Unpair);
-            ch.shutdown(device_id);
-        }
-        true
-    };
+    let removed = unpair_peer_core(state, device_id).await?;
     if removed {
         emit_peer_changed(connection).await;
     }
     Ok(removed)
+}
+
+/// El desapareo local sin la parte de D-Bus (emitir la señal), para poder
+/// probarlo sin un bus.
+///
+/// Saca el pareo del registro, le avisa al par, encola el cierre de la sesión
+/// **y la marca como no pareada bajo el mismo candado**. Lo último importa:
+/// `shutdown` sólo encola el cierre, así que hasta que la sesión lo procese
+/// `session_still_paired` la seguiría viendo pareada, y una acción de energía
+/// con el permiso pendiente podría ejecutarse tras el desapareo. Es el mismo
+/// gesto que hace el brazo `Message::Unpair` cuando desparea el par.
+async fn unpair_peer_core(state: &Arc<Mutex<State>>, device_id: &str) -> Result<bool, String> {
+    let mut guard = state.lock().await;
+    // Se copia la entrada antes de tocarla, para poder restaurarla si no se puede
+    // guardar.
+    let Some(previous) = guard.registry.paired_peer(device_id).cloned() else {
+        return Ok(false);
+    };
+    guard.registry.unpin_peer(device_id);
+    if let Err(err) = guard.registry.save() {
+        // No se guardó: el desapareo no es durable, así que se restaura el par en
+        // memoria para que el estado vivo y el disco digan lo mismo, y se avisa
+        // para poder reintentar.
+        guard.registry.pin_peer(
+            device_id,
+            &previous.model,
+            &previous.fingerprint,
+            &crate::now_iso8601(),
+        );
+        return Err(format!("no se pudo guardar el desapareo: {err}"));
+    }
+    if let Some(ch) = guard.channel.as_mut() {
+        ch.send_to(device_id, Message::Unpair);
+        ch.shutdown(device_id);
+        if let Some(session) = ch.sessions.get_mut(device_id) {
+            session.paired = false;
+        }
+    }
+    Ok(true)
 }
 
 /// Emite la señal de que cambió el conjunto de pares (descubierto, conectado o
@@ -2449,6 +2497,10 @@ async fn authorize_and_apply_power(
     device_id: String,
     session_id: u64,
     state: Arc<Mutex<State>>,
+    // El permiso del semáforo de energía: se sostiene mientras dura esta tarea
+    // (consulta del permiso + acción) y se suelta al terminar, para acotar las
+    // autorizaciones en vuelo. No se usa; sólo se retiene.
+    _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let granted = crate::permiso::puede(crate::permiso::POWER, &detalle)
         .await
@@ -2641,6 +2693,7 @@ mod tests {
                 .collect(),
             commands,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
+            power_controls: Arc::new(Semaphore::new(MAX_CONCURRENT_POWER_CONTROLS)),
             last_pair_prompt: None,
             connection: None,
         }
@@ -3277,6 +3330,48 @@ mod tests {
     async fn una_conexion_de_reemplazo_no_hereda_el_permiso_de_la_sesion_anterior() {
         let (state, _rx) = state_with_session(true).await;
         assert!(!session_still_paired(&state, "par", 999).await);
+    }
+
+    /// Redirige `XDG_CONFIG_HOME` (global del proceso, de ahí `ENV_LOCK`) para que
+    /// `registry.save()` no escriba en el disco real.
+    #[tokio::test]
+    async fn desparear_localmente_marca_la_sesion_como_no_pareada() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("desapareo");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+
+        let (state, _rx) = state_with_session(true).await;
+        state
+            .lock()
+            .await
+            .registry
+            .pin_peer("par", "Teléfono", "AA:BB", "2026-01-01T00:00:00Z");
+        assert!(session_still_paired(&state, "par", 1).await);
+
+        assert_eq!(unpair_peer_core(&state, "par").await, Ok(true));
+
+        assert!(
+            !session_still_paired(&state, "par", 1).await,
+            "tras desparear, una acción pendiente no debe verse como pareada"
+        );
+        assert_eq!(unpair_peer_core(&state, "desconocido").await, Ok(false));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn solo_una_accion_de_energia_cabe_en_vuelo() {
+        let (state, _rx) = state_with_session(true).await;
+        let first = power_control_permit(&state).await;
+        assert!(first.is_some(), "la primera se concede");
+        assert!(
+            power_control_permit(&state).await.is_none(),
+            "con una en vuelo la segunda se descarta"
+        );
+        drop(first);
+        assert!(
+            power_control_permit(&state).await.is_some(),
+            "al soltar la primera vuelve a haber lugar"
+        );
     }
 
     #[tokio::test]
