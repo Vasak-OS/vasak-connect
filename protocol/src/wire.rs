@@ -30,7 +30,11 @@ use serde::{Deserialize, Serialize};
 /// ([`Message::MediaControl`]). Una punta en la versión 2 no conoce el mensaje y
 /// lo rechazaría al deserializar; por eso se negocia la versión en el `Hello`
 /// antes de mandarlo, en vez de que falle a mitad de la conversación.
-pub const PROTOCOL_VERSION: u16 = 3;
+///
+/// La versión 4 suma el control de energía ([`Message::PowerControl`]): suspender
+/// o bloquear el escritorio. Es más sensible que la reproducción, así que además
+/// del pareo pasa por un permiso por capacidad revocable del lado del daemon.
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// El tipo de servicio DNS-SD que el daemon publica y la app busca.
 ///
@@ -121,6 +125,21 @@ pub enum MediaAction {
     Previous,
 }
 
+/// Una acción de control de energía que el teléfono manda al escritorio.
+///
+/// Es la acción más sensible del canal: apaga o bloquea el equipo. El daemon la
+/// aplica por `org.freedesktop.login1`, y a diferencia de la reproducción, cada
+/// acción pasa además por un permiso por capacidad revocable. Una acción que
+/// esta versión no conoce **falla al deserializar**, igual que el resto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    /// Suspender el equipo (a RAM).
+    Suspend,
+    /// Bloquear la sesión en curso.
+    Lock,
+}
+
 /// Estado de la batería del teléfono, empujado al escritorio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatteryStatus {
@@ -204,6 +223,12 @@ pub enum Message {
     /// [`crate::pure::decide_incoming_media`].
     MediaControl {
         action: MediaAction,
+    },
+    /// El teléfono suspende o bloquea el escritorio. Además del pareo, el daemon
+    /// exige un permiso por capacidad revocable antes de actuar; la decisión pura
+    /// está en [`crate::pure::decide_incoming_power`].
+    PowerControl {
+        action: PowerAction,
     },
     FileOffer(FileOffer),
     /// Cómo terminó una transferencia, para la punta que ofreció.
@@ -445,7 +470,37 @@ mod tests {
     }
 
     #[test]
-    fn la_version_del_protocolo_es_la_3() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+    fn la_version_del_protocolo_es_la_4() {
+        assert_eq!(PROTOCOL_VERSION, 4);
+    }
+
+    #[test]
+    fn el_control_de_energia_sobrevive_al_viaje_de_ida_y_vuelta() {
+        for action in [PowerAction::Suspend, PowerAction::Lock] {
+            let msg = Message::PowerControl { action };
+            assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn el_control_de_energia_va_en_snake_case() {
+        assert_eq!(
+            json(&Message::PowerControl {
+                action: PowerAction::Suspend
+            }),
+            serde_json::json!({"type":"power_control","action":"suspend"})
+        );
+        assert_eq!(
+            json(&Message::PowerControl {
+                action: PowerAction::Lock
+            }),
+            serde_json::json!({"type":"power_control","action":"lock"})
+        );
+    }
+
+    #[test]
+    fn una_accion_de_energia_desconocida_no_se_decodifica() {
+        assert!(decode(br#"{"type":"power_control","action":"explode"}"#).is_err());
+        assert!(decode(br#"{"type":"power_control"}"#).is_err());
     }
 }

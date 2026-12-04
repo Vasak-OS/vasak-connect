@@ -34,33 +34,44 @@
 
 use std::time::Duration;
 
-/// El recurso, tal como lo nombra el servicio de permisos.
-const RECURSO: &str = "camera";
+/// La cámara del teléfono, tal como la nombra el servicio de permisos.
+pub const CAMERA: &str = "camera";
+
+/// El control de energía del escritorio (suspender/bloquear), tal como lo nombra
+/// el servicio de permisos. Es un recurso aparte de la cámara: la persona concede
+/// o revoca «el teléfono puede suspender o bloquear el equipo» por su cuenta.
+pub const POWER: &str = "power";
 
 /// Cuánto se espera una respuesta.
 ///
 /// Generoso a propósito: si es la primera vez, del otro lado hay una persona
 /// leyendo un diálogo. Pero con techo, porque sin él una sesión sin agente
-/// dejaría la llamada colgada para siempre y el pedido de cámara no terminaría
-/// nunca — ni con un sí ni con un no.
+/// dejaría la llamada colgada para siempre y el pedido no terminaría nunca — ni
+/// con un sí ni con un no.
 const ESPERA: Duration = Duration::from_secs(120);
 
-/// Si se puede encender la cámara del teléfono.
+/// Si se puede encender la cámara del teléfono. Es el permiso de [`CAMERA`].
+pub async fn puede_usar_la_camara(detalle: &str) -> Result<(), String> {
+    puede(CAMERA, detalle).await
+}
+
+/// Si el servicio de permisos concede un `recurso` para esta máquina.
 ///
 /// **Falla cerrado.** Si el servicio no está, no contesta o tarda demasiado, la
-/// respuesta es que no. La cámara es justo lo que no se concede por omisión: un
-/// fallo del servicio no puede terminar en «bueno, dale», porque entonces
-/// bastaría con voltear el servicio para saltearse el permiso.
+/// respuesta es que no. Estos recursos (la cámara del teléfono, el control de
+/// energía) son justo lo que no se concede por omisión: un fallo del servicio no
+/// puede terminar en «bueno, dale», porque entonces bastaría con voltear el
+/// servicio para saltearse el permiso.
 ///
 /// `detalle` es para el diálogo —de qué teléfono se trata— y no cambia la
 /// decisión guardada: sirve para que la pregunta diga algo, no para poder
 /// hacerla dos veces con distinto texto.
-pub async fn puede_usar_la_camara(detalle: &str) -> Result<(), String> {
+pub async fn puede(recurso: &str, detalle: &str) -> Result<(), String> {
     let connection = zbus::Connection::system()
         .await
         .map_err(|e| format!("no se pudo hablar con el servicio de permisos: {e}"))?;
 
-    let argumentos = (RECURSO, detalle);
+    let argumentos = (recurso, detalle);
     let llamada = connection.call_method(
         Some("ar.net.vasak.os.Permissions"),
         "/ar/net/vasak/os/Permissions",
@@ -71,8 +82,8 @@ pub async fn puede_usar_la_camara(detalle: &str) -> Result<(), String> {
 
     let respuesta = tokio::time::timeout(ESPERA, llamada)
         .await
-        .map_err(|_| "el permiso de cámara no se contestó a tiempo".to_string())?
-        .map_err(|e| format!("no se pudo consultar el permiso de cámara: {e}"))?;
+        .map_err(|_| format!("el permiso de {recurso} no se contestó a tiempo"))?
+        .map_err(|e| format!("no se pudo consultar el permiso de {recurso}: {e}"))?;
 
     let concedido: bool = respuesta
         .body()
@@ -82,7 +93,7 @@ pub async fn puede_usar_la_camara(detalle: &str) -> Result<(), String> {
     if concedido {
         Ok(())
     } else {
-        Err("no se permitió usar la cámara del teléfono".to_string())
+        Err(format!("no se concedió el permiso de {recurso}"))
     }
 }
 
@@ -90,13 +101,14 @@ pub async fn puede_usar_la_camara(detalle: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// El recurso tiene que ser el que el servicio conoce. Si se escribiera
-    /// otro, el servicio lo rechazaría por desconocido y la cámara quedaría
-    /// bloqueada sin que ninguna pantalla ofrezca desbloquearla — que es
-    /// exactamente lo que este cambio viene a evitar.
+    /// Los recursos tienen que ser los que el servicio conoce. Si se escribiera
+    /// otro, el servicio lo rechazaría por desconocido y el recurso quedaría
+    /// bloqueado sin que ninguna pantalla ofrezca desbloquearlo — que es
+    /// exactamente lo que este permiso viene a evitar.
     #[test]
-    fn el_recurso_es_el_que_el_servicio_nombra() {
-        assert_eq!(RECURSO, "camera");
+    fn los_recursos_son_los_que_el_servicio_nombra() {
+        assert_eq!(CAMERA, "camera");
+        assert_eq!(POWER, "power");
     }
 
     /// La espera tiene techo, y no es corto.

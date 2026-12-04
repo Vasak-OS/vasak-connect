@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use crate::wire::{
-    self, BatteryStatus, DeviceKind, MediaAction, Message, PeerInfo, PROTOCOL_VERSION,
+    self, BatteryStatus, DeviceKind, MediaAction, Message, PeerInfo, PowerAction, PROTOCOL_VERSION,
 };
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
@@ -837,6 +837,34 @@ pub fn choose_mpris_target(players: &[MprisPlayer]) -> Option<&str> {
         .map(|p| p.name.as_str())
 }
 
+// ── Control de energía (login1) ──────────────────────────────────────────────
+
+/// Si se admite una acción de energía que empuja un par, dados el pareo y si el
+/// permiso por capacidad quedó **concedido**.
+///
+/// Es la puerta más estricta del canal, a propósito: suspender o bloquear el
+/// equipo es sensible, así que no alcanza con estar pareado —como sí alcanza para
+/// la reproducción—; hace falta además el permiso por capacidad. **Falla
+/// cerrado**: `granted` es `true` sólo cuando el servicio de permisos contestó
+/// que sí; si denegó, no está, no contesta o tarda demasiado, el que llama pasa
+/// `false` y acá no se actúa. La composición vive en una función pura para poder
+/// probar las tres salidas (concedido → actúa; denegado o no consultable → no
+/// actúa) sin un bus.
+pub fn decide_incoming_power(paired: bool, granted: bool) -> bool {
+    paired && granted
+}
+
+/// El método de `org.freedesktop.login1.Manager` que corresponde a una acción de
+/// energía. `Suspend` toma un `bool` (interactivo) y `LockSession` el id de la
+/// sesión; esos argumentos los arma la capa que toca D-Bus. Aislado para probar
+/// el mapeo sin un bus.
+pub fn login1_method(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Suspend => "Suspend",
+        PowerAction::Lock => "LockSession",
+    }
+}
+
 // ── Recepción de archivos ────────────────────────────────────────────────────
 
 /// Tope de un archivo entrante, en bytes. Un `FileOffer` que lo pase se rechaza
@@ -988,6 +1016,30 @@ pub fn build_outgoing_offer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_energia_actua_solo_si_esta_pareado_y_el_permiso_esta_concedido() {
+        assert!(decide_incoming_power(true, true));
+    }
+
+    // `granted == false` cubre tanto «denegado» como «no se pudo consultar»
+    // (servicio ausente, caído o lento): ambos colapsan vía `is_ok()` en el que llama.
+    #[test]
+    fn la_energia_no_actua_con_permiso_denegado_o_no_consultable() {
+        assert!(!decide_incoming_power(true, false));
+    }
+
+    #[test]
+    fn la_energia_no_actua_sin_parear_aunque_el_permiso_este_concedido() {
+        assert!(!decide_incoming_power(false, true));
+        assert!(!decide_incoming_power(false, false));
+    }
+
+    #[test]
+    fn cada_accion_de_energia_mapea_a_su_metodo_de_login1() {
+        assert_eq!(login1_method(PowerAction::Suspend), "Suspend");
+        assert_eq!(login1_method(PowerAction::Lock), "LockSession");
+    }
 
     fn peer(fingerprint: &str) -> PeerInfo {
         PeerInfo {

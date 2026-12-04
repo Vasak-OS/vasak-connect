@@ -32,7 +32,8 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::FramedRead;
 use tracing::{debug, info, warn};
 use vasak_connect_protocol::wire::{
-    BatteryStatus, DeviceKind, FileOffer, MediaAction, Message, PeerInfo, PROTOCOL_VERSION,
+    BatteryStatus, DeviceKind, FileOffer, MediaAction, Message, PeerInfo, PowerAction,
+    PROTOCOL_VERSION,
 };
 
 use crate::{notify, State};
@@ -130,6 +131,13 @@ const SEND_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// keepalive y el cierre de esa sesión. Con techo, la llamada falla sola y la
 /// sesión sigue; corto, porque contestar un control de transporte es inmediato.
 const MPRIS_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Plazo de la llamada D-Bus a `login1` para suspender o bloquear. Como el
+/// control de reproducción, se `await`ea dentro del bucle de la sesión, así que
+/// un `login1` que no contesta lo colgaría; con techo, la acción falla sola y la
+/// sesión sigue. Es el permiso (no esta llamada) el que puede tardar porque hay
+/// una persona leyendo un diálogo, y ése ya tiene su propio plazo en `permiso`.
+const POWER_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Cada cuántos bytes servidos se emite una señal de progreso. Emitir por cada
 /// trozo de 64 KiB haría decenas de miles de señales para un archivo grande; un
@@ -1038,6 +1046,27 @@ where
             let paired = session_paired(state, device_id).await;
             if pure::decide_incoming_media(paired) {
                 apply_media_control(connection, action).await;
+            }
+            true
+        }
+        Message::PowerControl { action } => {
+            // Suspender o bloquear el escritorio es la acción más sensible del
+            // canal: además del pareo, pasa por un permiso por capacidad
+            // revocable. **Falla cerrado** — si el permiso no se puede consultar
+            // (el servicio no está, no contesta), `puede` devuelve `Err` y no se
+            // actúa. Sin parear ni se consulta el permiso: se ignora en silencio,
+            // como el resto del estado entrante.
+            let paired = session_paired(state, device_id).await;
+            if paired {
+                let detalle = pure::sanitize_peer_name(&peer.name);
+                let granted = crate::permiso::puede(crate::permiso::POWER, &detalle)
+                    .await
+                    .is_ok();
+                if pure::decide_incoming_power(paired, granted) {
+                    apply_power_control(action).await;
+                } else {
+                    debug!(%device_id, "permiso de energía denegado o no consultable: no se actúa");
+                }
             }
             true
         }
@@ -2382,6 +2411,67 @@ async fn mpris_is_playing(connection: &zbus::Connection, name: &str) -> bool {
         })
         .and_then(|value| String::try_from(value).ok());
     status.as_deref() == Some("Playing")
+}
+
+/// Aplica una acción de energía por `org.freedesktop.login1`.
+///
+/// Va por el bus de **sistema** (como el servicio de permisos), no por el de
+/// sesión: `login1` vive ahí. Best-effort y con plazo ([`POWER_CALL_TIMEOUT`]):
+/// un `login1` que no contesta no debe colgar la sesión. El permiso por
+/// capacidad ya se consultó y concedió antes de llamar acá (ver el brazo de
+/// `PowerControl`). Suspender no necesita id; bloquear usa el id de la sesión en
+/// curso (`XDG_SESSION_ID`) —el mismo mecanismo que `loginctl lock-session`—; sin
+/// ese id no hay sesión que bloquear y se registra en vez de actuar a ciegas.
+async fn apply_power_control(action: PowerAction) {
+    let connection = match zbus::Connection::system().await {
+        Ok(connection) => connection,
+        Err(err) => {
+            debug!(error = %err, "no se pudo hablar con login1 para la acción de energía");
+            return;
+        }
+    };
+    let method = pure::login1_method(action);
+    let result = match action {
+        // `Suspend(interactive)`: no interactivo, para que no abra su propio
+        // diálogo de confirmación —la decisión ya la tomó el permiso por capacidad—.
+        PowerAction::Suspend => {
+            let call = connection.call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                method,
+                &(false,),
+            );
+            timeout(POWER_CALL_TIMEOUT, call).await
+        }
+        // `LockSession(session_id)`: emite la señal `Lock` de login1 que el
+        // bloqueador de la sesión (vasak-session-manager) atiende.
+        PowerAction::Lock => {
+            let Some(session_id) = std::env::var("XDG_SESSION_ID")
+                .ok()
+                .filter(|id| !id.is_empty())
+            else {
+                debug!("sin XDG_SESSION_ID: no se puede bloquear la sesión");
+                return;
+            };
+            // La tupla de argumentos vive en una variable para que su préstamo
+            // dure lo que dura el `await`, no sólo hasta el `;` de la llamada.
+            let args = (session_id,);
+            let call = connection.call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                method,
+                &args,
+            );
+            timeout(POWER_CALL_TIMEOUT, call).await
+        }
+    };
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => debug!(error = %err, method, "la acción de energía falló"),
+        Err(_) => debug!(method, "login1 no contestó la acción de energía a tiempo"),
+    }
 }
 
 /// Emite la señal de que un par pareado envió un archivo, ya recibido y guardado.
