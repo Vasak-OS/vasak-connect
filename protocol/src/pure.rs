@@ -1029,6 +1029,8 @@ mod tests {
         assert!(!decide_incoming_power(true, false));
     }
 
+    // `paired == false` también cubre «ya no pareado al actuar» (re-chequeo tras
+    // la consulta de permiso, `session_still_paired`): entra por esta misma rama.
     #[test]
     fn la_energia_no_actua_sin_parear_aunque_el_permiso_este_concedido() {
         assert!(!decide_incoming_power(false, true));

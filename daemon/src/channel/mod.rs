@@ -1052,21 +1052,24 @@ where
         Message::PowerControl { action } => {
             // Suspender o bloquear el escritorio es la acción más sensible del
             // canal: además del pareo, pasa por un permiso por capacidad
-            // revocable. **Falla cerrado** — si el permiso no se puede consultar
-            // (el servicio no está, no contesta), `puede` devuelve `Err` y no se
-            // actúa. Sin parear ni se consulta el permiso: se ignora en silencio,
-            // como el resto del estado entrante.
-            let paired = session_paired(state, device_id).await;
-            if paired {
-                let detalle = pure::sanitize_peer_name(&peer.name);
-                let granted = crate::permiso::puede(crate::permiso::POWER, &detalle)
-                    .await
-                    .is_ok();
-                if pure::decide_incoming_power(paired, granted) {
-                    apply_power_control(action).await;
-                } else {
-                    debug!(%device_id, "permiso de energía denegado o no consultable: no se actúa");
-                }
+            // revocable. Sin parear ni se consulta el permiso: se ignora en
+            // silencio (y así un aparato sin parear no puede provocar diálogos).
+            //
+            // La consulta del permiso puede tardar —del otro lado puede haber una
+            // persona leyendo un diálogo— y **no debe frenar el bucle de
+            // recepción**, que tiene que seguir atendiendo el keepalive y el
+            // cierre. Por eso se resuelve en una tarea aparte. El pareo se
+            // re-verifica DESPUÉS del permiso, justo antes de actuar: entre tanto
+            // el par pudo desparearse (TOCTOU). El chequeo de acá es sólo un
+            // filtro rápido para no spawnear por un aparato sin parear.
+            if session_paired(state, device_id).await {
+                tokio::spawn(authorize_and_apply_power(
+                    action,
+                    pure::sanitize_peer_name(&peer.name),
+                    device_id.to_string(),
+                    session_id,
+                    state.clone(),
+                ));
             }
             true
         }
@@ -1155,6 +1158,23 @@ async fn session_paired(state: &Arc<Mutex<State>>, device_id: &str) -> bool {
         .as_ref()
         .and_then(|ch| ch.sessions.get(device_id))
         .is_some_and(|session| session.paired)
+}
+
+/// Si la sesión con ese par sigue pareada **y es la misma** (mismo `session_id`).
+///
+/// Se re-verifica justo antes de ejecutar una acción de energía, no sólo al
+/// recibir el mensaje: entre el chequeo inicial y el fin de la consulta de
+/// permiso —que puede tener un diálogo abierto un buen rato— el par pudo
+/// desparearse, o una conexión de reemplazo pudo tomar su lugar con el mismo
+/// `device_id`. En cualquiera de esos casos la acción no corre (cierra el TOCTOU
+/// de «pareado al recibir, ya no al actuar»).
+async fn session_still_paired(state: &Arc<Mutex<State>>, device_id: &str, session_id: u64) -> bool {
+    let guard = state.lock().await;
+    guard
+        .channel
+        .as_ref()
+        .and_then(|ch| ch.sessions.get(device_id))
+        .is_some_and(|session| session.paired && session.session_id == session_id)
 }
 
 /// Guarda la última batería que empujó el par, para que la consulta `peer_battery`
@@ -2413,6 +2433,34 @@ async fn mpris_is_playing(connection: &zbus::Connection, name: &str) -> bool {
     status.as_deref() == Some("Playing")
 }
 
+/// Consulta el permiso por capacidad de energía y, si se concede **y el par
+/// sigue pareado en la misma sesión**, aplica la acción.
+///
+/// Corre en su propia tarea (la spawnea el brazo de `PowerControl`) para no
+/// frenar el bucle de recepción mientras el permiso se resuelve —puede haber un
+/// diálogo abierto—. **Falla cerrado**: permiso denegado o no consultable (el
+/// servicio no está, no contesta), o par que dejó de estar pareado mientras
+/// tanto → no actúa. La decisión es pura y medible
+/// ([`pure::decide_incoming_power`]); acá se juntan el permiso y el re-chequeo
+/// del pareo.
+async fn authorize_and_apply_power(
+    action: PowerAction,
+    detalle: String,
+    device_id: String,
+    session_id: u64,
+    state: Arc<Mutex<State>>,
+) {
+    let granted = crate::permiso::puede(crate::permiso::POWER, &detalle)
+        .await
+        .is_ok();
+    let still_paired = session_still_paired(&state, &device_id, session_id).await;
+    if pure::decide_incoming_power(still_paired, granted) {
+        apply_power_control(action).await;
+    } else {
+        debug!(%device_id, "energía: permiso denegado/no consultable o par ya no pareado: no se actúa");
+    }
+}
+
 /// Aplica una acción de energía por `org.freedesktop.login1`.
 ///
 /// Va por el bus de **sistema** (como el servicio de permisos), no por el de
@@ -3211,6 +3259,30 @@ mod tests {
             .sessions
             .insert("par".into(), s);
         (state, rx)
+    }
+
+    #[tokio::test]
+    async fn el_par_pareado_con_la_misma_sesion_sigue_pareado() {
+        let (state, _rx) = state_with_session(true).await;
+        assert!(session_still_paired(&state, "par", 1).await);
+    }
+
+    #[tokio::test]
+    async fn el_par_que_se_desparejo_durante_la_consulta_no_cuenta_como_pareado() {
+        let (state, _rx) = state_with_session(false).await;
+        assert!(!session_still_paired(&state, "par", 1).await);
+    }
+
+    #[tokio::test]
+    async fn una_conexion_de_reemplazo_no_hereda_el_permiso_de_la_sesion_anterior() {
+        let (state, _rx) = state_with_session(true).await;
+        assert!(!session_still_paired(&state, "par", 999).await);
+    }
+
+    #[tokio::test]
+    async fn un_par_inexistente_no_cuenta_como_pareado() {
+        let (state, _rx) = state_with_session(true).await;
+        assert!(!session_still_paired(&state, "otro", 1).await);
     }
 
     #[tokio::test]
