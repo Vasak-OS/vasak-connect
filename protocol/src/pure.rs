@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 
-use crate::wire::{self, BatteryStatus, DeviceKind, Message, PeerInfo, PROTOCOL_VERSION};
+use crate::wire::{
+    self, BatteryStatus, DeviceKind, MediaAction, Message, PeerInfo, PROTOCOL_VERSION,
+};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -782,6 +784,57 @@ pub fn accept_incoming_clipboard(paired: bool, text: String) -> Option<String> {
         return None;
     }
     Some(text)
+}
+
+// ── Control de reproducción (MPRIS) ──────────────────────────────────────────
+
+/// Si se admite una acción de control de reproducción que empuja un par.
+///
+/// La puerta es la misma que la del portapapeles o la batería: sólo de un par
+/// **pareado**. Controlar el reproductor del escritorio desde un aparato sin
+/// parear es dejar que cualquiera en la red maneje la música; un par sin parear
+/// se ignora en silencio. Controlar la reproducción no se considera sensible
+/// como para pedir un permiso aparte —no expone datos ni cambia el estado del
+/// equipo—, así que basta con el pareo; la energía (suspender/bloquear), que sí
+/// lo es, pasa además por un permiso por capacidad.
+pub fn decide_incoming_media(paired: bool) -> bool {
+    paired
+}
+
+/// El método de `org.mpris.MediaPlayer2.Player` que corresponde a una acción.
+///
+/// Es el mapa entre el contrato de red y D-Bus, aislado para poder probarlo sin
+/// un bus: la capa que toca D-Bus sólo llama al método que esto devuelve.
+pub fn mpris_method(action: MediaAction) -> &'static str {
+    match action {
+        MediaAction::PlayPause => "PlayPause",
+        MediaAction::Next => "Next",
+        MediaAction::Previous => "Previous",
+    }
+}
+
+/// Un reproductor MPRIS visto en el bus: su nombre de bus y si está sonando.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MprisPlayer {
+    /// El nombre único o bien conocido en el bus (`org.mpris.MediaPlayer2.*`).
+    pub name: String,
+    /// `true` si su `PlaybackStatus` es `Playing`.
+    pub playing: bool,
+}
+
+/// Elige a qué reproductor mandarle la acción, entre los que hay en el bus.
+///
+/// Prefiere el que está sonando —es el que la persona piensa como "now-playing"
+/// cuando tiene varios abiertos— y, si ninguno suena, el primero de la lista
+/// (para que un `PlayPause` reanude algo pausado). `None` si no hay ninguno, y
+/// entonces no hay nada que controlar. El orden del bus no es estable, pero sí
+/// lo es "el que suena": con un solo reproductor —el caso normal— da igual.
+pub fn choose_mpris_target(players: &[MprisPlayer]) -> Option<&str> {
+    players
+        .iter()
+        .find(|p| p.playing)
+        .or_else(|| players.first())
+        .map(|p| p.name.as_str())
 }
 
 // ── Recepción de archivos ────────────────────────────────────────────────────
@@ -1780,5 +1833,48 @@ mod tests {
         assert_eq!(o.payload_port, 5555);
         // Un archivo vacío es válido de ofrecer.
         assert!(build_outgoing_offer("t".into(), "a", 0, 1).is_some());
+    }
+
+    fn player(name: &str, playing: bool) -> MprisPlayer {
+        MprisPlayer {
+            name: name.into(),
+            playing,
+        }
+    }
+
+    #[test]
+    fn el_control_de_medios_solo_actua_si_el_par_esta_pareado() {
+        assert!(decide_incoming_media(true));
+        assert!(!decide_incoming_media(false));
+    }
+
+    #[test]
+    fn cada_accion_de_medios_llama_al_metodo_mpris_que_le_toca() {
+        assert_eq!(mpris_method(MediaAction::PlayPause), "PlayPause");
+        assert_eq!(mpris_method(MediaAction::Next), "Next");
+        assert_eq!(mpris_method(MediaAction::Previous), "Previous");
+    }
+
+    #[test]
+    fn se_elige_el_reproductor_que_suena_aunque_no_sea_el_primero() {
+        let ps = [player("a", false), player("b", true), player("c", true)];
+        assert_eq!(choose_mpris_target(&ps), Some("b"));
+    }
+
+    #[test]
+    fn si_ninguno_suena_se_elige_el_primero() {
+        let ps = [player("a", false), player("b", false)];
+        assert_eq!(choose_mpris_target(&ps), Some("a"));
+    }
+
+    #[test]
+    fn sin_reproductores_no_hay_objetivo() {
+        assert_eq!(choose_mpris_target(&[]), None);
+    }
+
+    #[test]
+    fn con_un_solo_reproductor_se_elige_suene_o_no() {
+        assert_eq!(choose_mpris_target(&[player("x", true)]), Some("x"));
+        assert_eq!(choose_mpris_target(&[player("x", false)]), Some("x"));
     }
 }

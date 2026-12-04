@@ -25,7 +25,12 @@ use serde::{Deserialize, Serialize};
 /// un código derivado de las huellas y pasó a un intercambio Diffie-Hellman
 /// efímero con compromiso. Una punta con la versión 1 se rechaza limpio en el
 /// `Hello` en vez de hablar un pareo que ya no existe.
-pub const PROTOCOL_VERSION: u16 = 2;
+///
+/// La versión 3 suma el control de reproducción del escritorio desde el teléfono
+/// ([`Message::MediaControl`]). Una punta en la versión 2 no conoce el mensaje y
+/// lo rechazaría al deserializar; por eso se negocia la versión en el `Hello`
+/// antes de mandarlo, en vez de que falle a mitad de la conversación.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// El tipo de servicio DNS-SD que el daemon publica y la app busca.
 ///
@@ -96,6 +101,24 @@ pub struct PeerInfo {
     /// Huella SHA-256 del certificado, en hexadecimal con dos puntos, como la
     /// imprime OpenSSL.
     pub fingerprint: String,
+}
+
+/// Una acción de control de reproducción que el teléfono manda al escritorio.
+///
+/// Cada variante corresponde a un método del reproductor MPRIS
+/// (`org.mpris.MediaPlayer2.Player`) que el daemon aplica sobre el reproductor
+/// activo. Una acción que esta versión no conoce **falla al deserializar**: no
+/// se interpreta mal, igual que un `Message` de otra versión, y por eso primero
+/// se negocia [`PROTOCOL_VERSION`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    /// Alterna reproducir/pausar: un solo botón en la tarjeta de now-playing.
+    PlayPause,
+    /// Pista siguiente.
+    Next,
+    /// Pista anterior.
+    Previous,
 }
 
 /// Estado de la batería del teléfono, empujado al escritorio.
@@ -175,6 +198,13 @@ pub enum Message {
     Clipboard {
         text: String,
     },
+    /// El teléfono controla la reproducción del escritorio (now-playing): el
+    /// daemon aplica la acción sobre el reproductor MPRIS activo. Sólo de un par
+    /// pareado; la decisión de confianza está en
+    /// [`crate::pure::decide_incoming_media`].
+    MediaControl {
+        action: MediaAction,
+    },
     FileOffer(FileOffer),
     /// Cómo terminó una transferencia, para la punta que ofreció.
     FileResult {
@@ -251,6 +281,15 @@ mod tests {
             Message::FileResult {
                 id: "t1".into(),
                 ok: false,
+            },
+            Message::MediaControl {
+                action: MediaAction::PlayPause,
+            },
+            Message::MediaControl {
+                action: MediaAction::Next,
+            },
+            Message::MediaControl {
+                action: MediaAction::Previous,
             },
         ]
     }
@@ -383,5 +422,30 @@ mod tests {
             assert_eq!(text, format!("\"{}\"", kind.as_str()));
             assert_eq!(serde_json::from_str::<DeviceKind>(&text).unwrap(), kind);
         }
+    }
+
+    #[test]
+    fn el_control_de_medios_viaja_con_la_accion_en_snake_case() {
+        for (action, tag) in [
+            (MediaAction::PlayPause, "play_pause"),
+            (MediaAction::Next, "next"),
+            (MediaAction::Previous, "previous"),
+        ] {
+            assert_eq!(
+                json(&Message::MediaControl { action }),
+                serde_json::json!({"type":"media_control","action":tag})
+            );
+        }
+    }
+
+    #[test]
+    fn una_accion_de_medios_desconocida_no_se_decodifica() {
+        assert!(decode(br#"{"type":"media_control","action":"teleport"}"#).is_err());
+        assert!(decode(br#"{"type":"media_control"}"#).is_err());
+    }
+
+    #[test]
+    fn la_version_del_protocolo_es_la_3() {
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 }
