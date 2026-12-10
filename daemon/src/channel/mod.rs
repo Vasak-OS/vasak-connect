@@ -2134,6 +2134,23 @@ fn spawn_discovery(
     });
 }
 
+/// Del servicio resuelto: el TXT como mapa y la primera dirección con el puerto.
+fn resolved_parts(
+    info: &mdns_sd::ResolvedService,
+) -> (HashMap<String, String>, Option<SocketAddr>) {
+    let properties = info
+        .txt_properties
+        .iter()
+        .map(|prop| (prop.key().to_string(), prop.val_str().to_string()))
+        .collect();
+    let address = info
+        .addresses
+        .iter()
+        .next()
+        .map(|ip| SocketAddr::new(ip.to_ip_addr(), info.port));
+    (properties, address)
+}
+
 /// Un par resuelto por mDNS: se guarda en lo descubierto si es ajeno y bien
 /// formado.
 async fn handle_resolved(
@@ -2142,11 +2159,7 @@ async fn handle_resolved(
     state: &Arc<Mutex<State>>,
     connection: &zbus::Connection,
 ) {
-    let properties: HashMap<String, String> = info
-        .txt_properties
-        .iter()
-        .map(|prop| (prop.key().to_string(), prop.val_str().to_string()))
-        .collect();
+    let (properties, address) = resolved_parts(&info);
 
     let Some(mut peer) = parse_peer_txt(&properties) else {
         return;
@@ -2163,12 +2176,7 @@ async fn handle_resolved(
     if peer.device_id == own_device_id {
         return;
     }
-    let Some(address) = info
-        .addresses
-        .iter()
-        .next()
-        .map(|ip| SocketAddr::new(ip.to_ip_addr(), info.port))
-    else {
+    let Some(address) = address else {
         return;
     };
     let fullname = info.fullname.clone();
@@ -2657,6 +2665,53 @@ pub async fn peer_battery(state: &Arc<Mutex<State>>, device_id: &str) -> (bool, 
 mod tests {
     use super::*;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    fn resolved(ips: &[std::net::IpAddr], port: u16) -> mdns_sd::ResolvedService {
+        let props = [("fp", "abc123"), ("name", "Pixel 8")];
+        mdns_sd::ServiceInfo::new(
+            "_vasak._tcp.local.",
+            "equipo",
+            "equipo.local.",
+            ips,
+            port,
+            &props[..],
+        )
+        .unwrap()
+        .as_resolved_service()
+    }
+
+    #[test]
+    fn el_servicio_resuelto_da_la_direccion_ipv4_y_el_puerto_anunciados() {
+        let ip: std::net::IpAddr = "192.168.1.42".parse().unwrap();
+        let (_, address) = resolved_parts(&resolved(&[ip], 5151));
+        assert_eq!(address, Some(SocketAddr::new(ip, 5151)));
+    }
+
+    #[test]
+    fn el_servicio_resuelto_da_la_direccion_ipv6_sin_alterar_los_octetos() {
+        let ip: std::net::IpAddr = "2001:db8::7".parse().unwrap();
+        let (_, address) = resolved_parts(&resolved(&[ip], 6000));
+        assert_eq!(address, Some(SocketAddr::new(ip, 6000)));
+    }
+
+    #[test]
+    fn con_varias_direcciones_se_elige_una_de_las_anunciadas() {
+        let ips: Vec<std::net::IpAddr> =
+            vec!["10.0.0.1".parse().unwrap(), "fd00::1".parse().unwrap()];
+        let (_, address) = resolved_parts(&resolved(&ips, 7));
+        let address = address.unwrap();
+        assert!(ips.contains(&address.ip()));
+        assert_eq!(address.port(), 7);
+    }
+
+    #[test]
+    fn el_servicio_resuelto_vuelca_el_txt_a_un_mapa() {
+        let ip: std::net::IpAddr = "192.168.1.42".parse().unwrap();
+        let (props, _) = resolved_parts(&resolved(&[ip], 1));
+        assert_eq!(props.len(), 2);
+        assert_eq!(props["fp"], "abc123");
+        assert_eq!(props["name"], "Pixel 8");
+    }
 
     fn session(paired: bool, session_id: u64) -> (Session, mpsc::UnboundedReceiver<Outbound>) {
         let (outbound, rx) = mpsc::unbounded_channel();
