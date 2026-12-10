@@ -50,7 +50,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 tokio-stream = "0.1"
 bytes = "1"
 # Descubrimiento DNS-SD. Trae su propio hilo y entrega los eventos por un canal.
-mdns-sd = "0.13"
+mdns-sd = "0.22"
 # Cliente del Secret Service estándar, para guardar la clave privada del
 # certificado. 0.6 es la última serie sobre zbus 5 (la 0.7 salta a zbus 6, que
 # metería un segundo major de zbus en el binario); con las features por omisión
