@@ -2137,13 +2137,13 @@ fn spawn_discovery(
 /// Un par resuelto por mDNS: se guarda en lo descubierto si es ajeno y bien
 /// formado.
 async fn handle_resolved(
-    info: mdns_sd::ServiceInfo,
+    info: Box<mdns_sd::ResolvedService>,
     own_device_id: &str,
     state: &Arc<Mutex<State>>,
     connection: &zbus::Connection,
 ) {
     let properties: HashMap<String, String> = info
-        .get_properties()
+        .txt_properties
         .iter()
         .map(|prop| (prop.key().to_string(), prop.val_str().to_string()))
         .collect();
@@ -2164,14 +2164,14 @@ async fn handle_resolved(
         return;
     }
     let Some(address) = info
-        .get_addresses()
+        .addresses
         .iter()
         .next()
-        .map(|ip| SocketAddr::new(*ip, info.get_port()))
+        .map(|ip| SocketAddr::new(ip.to_ip_addr(), info.port))
     else {
         return;
     };
-    let fullname = info.get_fullname().to_string();
+    let fullname = info.fullname.clone();
 
     {
         let mut guard = state.lock().await;
