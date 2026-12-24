@@ -13,11 +13,21 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::debug;
 
 use crate::adb::{run, AdbError, CALL_TIMEOUT};
 use crate::icons::{cache_dir, collect_pngs, icon_extractor_dex, missing};
+
+/// Serializa la extracción entre llamadas concurrentes.
+///
+/// Dos `list_apps` solapados del mismo teléfono entraban juntos a extraer y
+/// reseteaban la misma carpeta de salida —en el aparato y la zona de paso
+/// local—, así que uno podía borrar lo que el otro estaba renderizando, bajando
+/// o recogiendo. Con el candado, el segundo entra recién cuando el primero
+/// terminó, y de paso se encuentra los íconos ya cacheados y no hace nada.
+static EXTRACT_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Renderizar y traer por USB los íconos de ~140 apps toma unos segundos; este
 /// techo sólo corta un teléfono trabado, no un barrido normal.
@@ -41,6 +51,10 @@ const ICON_SIZE: &str = "128";
 /// stdin sólo los paquetes que todavía no están cacheados; después trae los
 /// PNG que produjo. Devuelve sin tocar el aparato si no falta ninguno.
 pub async fn extract_icons(serial: &str, packages: &[String]) -> Result<(), AdbError> {
+    // Desde el chequeo de faltantes hasta la limpieza, una extracción por vez:
+    // ver EXTRACT_LOCK.
+    let _guard = EXTRACT_LOCK.lock().await;
+
     let cache_dir = cache_dir(serial);
     let missing = missing(&cache_dir, packages);
     if missing.is_empty() {
