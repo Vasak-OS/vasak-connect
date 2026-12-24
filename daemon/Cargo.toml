@@ -64,3 +64,5 @@ zeroize = "1"
 # este servicio que interpreta texto que viene de un aparato ajeno: el nombre
 # del modelo, el número de serie y los nombres de paquete los elige el teléfono.
 proptest = "1"
+# Directorios temporales para las pruebas de la caché de íconos.
+tempfile = "3"

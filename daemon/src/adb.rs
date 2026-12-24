@@ -12,9 +12,11 @@
 //! in, so the server is only started once udev has said there is something to
 //! talk to.
 
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -29,6 +31,22 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// device (128 apps) it takes a few seconds; a slow phone with more takes
 /// longer, and timing out turns a slow menu into an empty one.
 const LIST_APPS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Renderizar y traer por USB los íconos de ~140 apps toma unos segundos; este
+/// techo sólo corta un teléfono trabado, no un barrido normal.
+const EXTRACT_ICONS_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Carpeta en el teléfono donde se deja el extractor y los PNG que produce.
+/// Bajo `/data/local/tmp`, lo único escribible por el usuario de adb.
+const DEVICE_DEX: &str = "/data/local/tmp/vasak-connect/icon-extractor.dex";
+const DEVICE_ICONS: &str = "/data/local/tmp/vasak-connect/icons";
+
+/// La clase que `app_process` arranca; ver `android/IconExtractor.java`.
+const EXTRACTOR_CLASS: &str = "net.vasak.os.connect.IconExtractor";
+
+/// Lado del PNG que pide el extractor. 128 px alcanza para el menú y no infla
+/// la transferencia por USB.
+const ICON_SIZE: &str = "128";
 
 #[derive(Debug)]
 pub enum AdbError {
@@ -86,6 +104,154 @@ async fn run(args: &[&str], limit: Duration) -> Result<String, AdbError> {
         }));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Como [`run`], pero le pasa `stdin_data` por la entrada estándar del proceso.
+///
+/// El extractor de íconos lee los nombres de paquete por stdin (uno por línea);
+/// cerrar la escritura le marca el fin de la lista.
+async fn run_with_stdin(
+    args: &[&str],
+    stdin_data: &str,
+    limit: Duration,
+) -> Result<String, AdbError> {
+    debug!(?args, "adb (con stdin)");
+    let mut child = Command::new("adb")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_data.as_bytes()).await?;
+        // EOF: sin esto el extractor se queda esperando más paquetes.
+        stdin.shutdown().await.ok();
+    }
+
+    let output = match timeout(limit, child.wait_with_output()).await {
+        Ok(result) => result?,
+        Err(_) => return Err(AdbError::TimedOut),
+    };
+
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AdbError::Failed(if msg.is_empty() {
+            format!("código {}", output.status)
+        } else {
+            msg
+        }));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Dónde está el dex del extractor de íconos.
+///
+/// Instalado va en `/usr/share/vasak-connect`; en desarrollo (`cargo run`) se
+/// toma del árbol de fuentes. Un override por entorno ayuda a correr el daemon
+/// sin instalarlo y a las pruebas.
+fn icon_extractor_dex() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("VASAK_CONNECT_ICON_DEX") {
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    let installed = PathBuf::from("/usr/share/vasak-connect/icon-extractor.dex");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    let in_tree = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("android/icon-extractor.dex");
+    if in_tree.is_file() {
+        return Some(in_tree);
+    }
+    None
+}
+
+/// Saca a la caché del escritorio los íconos que falten de `packages`.
+///
+/// Empuja el extractor al teléfono y lo corre con `app_process`, pasándole por
+/// stdin sólo los paquetes que todavía no están cacheados; después trae los
+/// PNG que produjo. Devuelve sin tocar el aparato si no falta ninguno.
+pub async fn extract_icons(serial: &str, packages: &[String]) -> Result<(), AdbError> {
+    let cache_dir = crate::icons::cache_dir(serial);
+    let missing = crate::icons::missing(&cache_dir, packages);
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let dex = icon_extractor_dex()
+        .ok_or_else(|| AdbError::Failed("no se encontró el dex del extractor de íconos".into()))?;
+    let dex = dex.to_string_lossy().into_owned();
+
+    std::fs::create_dir_all(&cache_dir).map_err(AdbError::Io)?;
+
+    // El extractor, y una carpeta de salida vacía para que el pull traiga sólo
+    // los PNG de esta corrida.
+    run(&["-s", serial, "push", &dex, DEVICE_DEX], CALL_TIMEOUT).await?;
+    run(
+        &[
+            "-s",
+            serial,
+            "shell",
+            &format!("rm -rf {DEVICE_ICONS} && mkdir -p {DEVICE_ICONS}"),
+        ],
+        CALL_TIMEOUT,
+    )
+    .await?;
+
+    let command = format!(
+        "CLASSPATH={DEVICE_DEX} app_process / {EXTRACTOR_CLASS} {DEVICE_ICONS} {ICON_SIZE}"
+    );
+    run_with_stdin(
+        &["-s", serial, "shell", &command],
+        &missing.join("\n"),
+        EXTRACT_ICONS_TIMEOUT,
+    )
+    .await?;
+
+    // adb crea una subcarpeta con el nombre remoto al bajar un directorio, y la
+    // forma exacta cambia entre versiones; se baja a una zona de paso y se
+    // recogen los PNG de donde hayan caído.
+    let staging = cache_dir.join(".pull");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(AdbError::Io)?;
+    let pull_result = run(
+        &[
+            "-s",
+            serial,
+            "pull",
+            DEVICE_ICONS,
+            &staging.to_string_lossy(),
+        ],
+        EXTRACT_ICONS_TIMEOUT,
+    )
+    .await;
+    if let Err(err) = pull_result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    let gathered = collect_pngs(&staging, &cache_dir);
+    let _ = std::fs::remove_dir_all(&staging);
+    gathered.map_err(AdbError::Io)?;
+
+    Ok(())
+}
+
+/// Mueve a `into` todos los `.png` que haya bajo `from`, sin importar en qué
+/// subcarpeta los dejó `adb pull`.
+fn collect_pngs(from: &std::path::Path, into: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_pngs(&path, into)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("png") {
+            if let Some(name) = path.file_name() {
+                std::fs::rename(&path, into.join(name))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Starts the adb server if it is not already up.

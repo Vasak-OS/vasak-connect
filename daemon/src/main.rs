@@ -17,6 +17,7 @@
 mod adb;
 mod channel;
 mod hotplug;
+mod icons;
 mod notify;
 mod permiso;
 mod registry;
@@ -162,7 +163,7 @@ impl ConnectService {
             .await
             .map_err(|err| FdoError::Failed(err.to_string()))?;
 
-        let apps: Vec<App> = listed
+        let mut apps: Vec<App> = listed
             .into_iter()
             .map(|(package, label, system)| App {
                 package,
@@ -171,6 +172,20 @@ impl ConnectService {
                 icon: String::new(),
             })
             .collect();
+
+        // Los íconos son un extra: si la extracción falla —adb caído, el
+        // teléfono se desenchufó a mitad— el menú igual se arma con el ícono de
+        // tema o la inicial, así que el error no se propaga, sólo se anota.
+        let packages: Vec<String> = apps.iter().map(|app| app.package.clone()).collect();
+        if let Err(err) = adb::extract_icons(serial, &packages).await {
+            warn!(%serial, %err, "no se pudieron extraer los íconos de las apps");
+        }
+        let cache_dir = icons::cache_dir(serial);
+        for app in &mut apps {
+            if let Some(path) = icons::path_for(&cache_dir, &app.package) {
+                app.icon = path;
+            }
+        }
 
         let mut state = self.state.lock().await;
         state.apps.insert(serial.to_string(), apps.clone());
