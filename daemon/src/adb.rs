@@ -23,7 +23,7 @@ use vasak_connect_protocol::{Device, DeviceState, Transport};
 
 /// Long enough for a phone that is booting or waiting on the debugging prompt,
 /// short enough that a wedged adb does not hang the whole service.
-const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Listing apps makes the phone walk its whole package database. On the test
 /// device (128 apps) it takes a few seconds; a slow phone with more takes
@@ -62,7 +62,7 @@ impl From<std::io::Error> for AdbError {
     }
 }
 
-async fn run(args: &[&str], limit: Duration) -> Result<String, AdbError> {
+pub(crate) async fn run(args: &[&str], limit: Duration) -> Result<String, AdbError> {
     debug!(?args, "adb");
     let child = Command::new("adb")
         .args(args)
