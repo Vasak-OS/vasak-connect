@@ -10,6 +10,7 @@ import android.os.Looper;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 
@@ -72,11 +73,31 @@ public final class IconExtractor {
                 Canvas canvas = new Canvas(bitmap);
                 icon.setBounds(0, 0, size, size);
                 icon.draw(canvas);
-                FileOutputStream out = new FileOutputStream(new File(outDir, pkg + ".png"));
+                // Se escribe a un .tmp y recien se publica el .png si la
+                // compresion y el cierre salen bien. Un PNG a medias que quedara
+                // en su lugar lo recoge el daemon y lo cachea como completo, asi
+                // que nunca reintenta ese paquete (daemon/src/icons.rs). Al menor
+                // fallo se borra el .tmp y el paquete se reporta con ERR.
+                File target = new File(outDir, pkg + ".png");
+                File tmp = new File(outDir, pkg + ".png.tmp");
                 try {
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-                } finally {
-                    out.close();
+                    boolean compressed;
+                    FileOutputStream out = new FileOutputStream(tmp);
+                    try {
+                        compressed = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+                        out.flush();
+                    } finally {
+                        out.close();
+                    }
+                    if (!compressed) {
+                        throw new IOException("la compresion PNG devolvio false");
+                    }
+                    if (!tmp.renameTo(target)) {
+                        throw new IOException("no se pudo publicar " + target.getName());
+                    }
+                } catch (Throwable inner) {
+                    tmp.delete();
+                    throw inner;
                 }
                 System.out.println(pkg);
             } catch (Throwable t) {

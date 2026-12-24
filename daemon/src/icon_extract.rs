@@ -136,16 +136,33 @@ async fn run_with_stdin(
         .kill_on_drop(true)
         .spawn()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_data.as_bytes()).await?;
-        // EOF: sin esto el extractor se queda esperando más paquetes.
-        stdin.shutdown().await.ok();
-    }
+    // La escritura de stdin va en su propia tarea para que `wait_with_output`
+    // drene stdout/stderr en paralelo: si el extractor llena su salida mientras
+    // todavía le estamos escribiendo, `write_all` quedaría trabado esperando que
+    // adb lea, adb esperando que vaciemos su salida, y nadie avanza. Además todo
+    // —la escritura incluida— queda bajo el mismo `timeout`, así un teléfono que
+    // deja de leer corta en vez de colgar a `list_apps`.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let data = stdin_data.as_bytes().to_vec();
+        tokio::spawn(async move {
+            stdin.write_all(&data).await.ok();
+            // EOF: sin esto el extractor se queda esperando más paquetes.
+            stdin.shutdown().await.ok();
+        })
+    });
 
     let output = match timeout(limit, child.wait_with_output()).await {
         Ok(result) => result?,
-        Err(_) => return Err(AdbError::TimedOut),
+        Err(_) => {
+            if let Some(writer) = writer {
+                writer.abort();
+            }
+            return Err(AdbError::TimedOut);
+        }
     };
+    if let Some(writer) = writer {
+        writer.await.ok();
+    }
 
     if !output.status.success() {
         let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
