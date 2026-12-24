@@ -17,6 +17,7 @@
 mod adb;
 mod channel;
 mod hotplug;
+mod icon_extract;
 mod icons;
 mod notify;
 mod permiso;
@@ -177,15 +178,10 @@ impl ConnectService {
         // teléfono se desenchufó a mitad— el menú igual se arma con el ícono de
         // tema o la inicial, así que el error no se propaga, sólo se anota.
         let packages: Vec<String> = apps.iter().map(|app| app.package.clone()).collect();
-        if let Err(err) = adb::extract_icons(serial, &packages).await {
+        if let Err(err) = icon_extract::extract_icons(serial, &packages).await {
             warn!(%serial, %err, "no se pudieron extraer los íconos de las apps");
         }
-        let cache_dir = icons::cache_dir(serial);
-        for app in &mut apps {
-            if let Some(path) = icons::path_for(&cache_dir, &app.package) {
-                app.icon = path;
-            }
-        }
+        icons::fill(&mut apps, &icons::cache_dir(serial));
 
         let mut state = self.state.lock().await;
         state.apps.insert(serial.to_string(), apps.clone());

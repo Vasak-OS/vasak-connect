@@ -46,6 +46,56 @@ pub fn missing(cache_dir: &Path, packages: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Rellena el ícono de cada app con la ruta de su PNG cacheado, si lo tiene.
+///
+/// Las apps sin PNG quedan con el ícono vacío: el menú las dibuja igual con el
+/// ícono de tema o la inicial, así que un paquete sin caché no es un error.
+pub fn fill(apps: &mut [vasak_connect_protocol::App], cache_dir: &Path) {
+    for app in apps.iter_mut() {
+        if let Some(path) = path_for(cache_dir, &app.package) {
+            app.icon = path;
+        }
+    }
+}
+
+/// Dónde está el dex del extractor de íconos.
+///
+/// Instalado va en `/usr/share/vasak-connect`; en desarrollo (`cargo run`) se
+/// toma del árbol de fuentes. Un override por entorno ayuda a correr el daemon
+/// sin instalarlo y a las pruebas.
+pub fn icon_extractor_dex() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("VASAK_CONNECT_ICON_DEX") {
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    let installed = PathBuf::from("/usr/share/vasak-connect/icon-extractor.dex");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    let in_tree = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("android/icon-extractor.dex");
+    if in_tree.is_file() {
+        return Some(in_tree);
+    }
+    None
+}
+
+/// Mueve a `into` todos los `.png` que haya bajo `from`, sin importar en qué
+/// subcarpeta los dejó `adb pull`.
+pub fn collect_pngs(from: &Path, into: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_pngs(&path, into)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("png") {
+            if let Some(name) = path.file_name() {
+                std::fs::rename(&path, into.join(name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deja un texto que el teléfono eligió (serial o nombre de paquete) apto para
 /// ser **un** componente de ruta.
 ///
@@ -208,5 +258,103 @@ mod tests {
         std::fs::write(dir.path().join("com.a.png"), b"x").unwrap();
         assert!(missing(dir.path(), &["com.a".to_owned()]).is_empty());
         assert!(missing(dir.path(), &[]).is_empty());
+    }
+
+    fn app(package: &str, icon: &str) -> vasak_connect_protocol::App {
+        vasak_connect_protocol::App {
+            package: package.to_owned(),
+            label: package.to_owned(),
+            system: false,
+            icon: icon.to_owned(),
+        }
+    }
+
+    #[test]
+    fn fill_pone_la_ruta_solo_a_la_app_que_tiene_png() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("com.b.png"), b"x").unwrap();
+        let mut apps = vec![app("com.a", ""), app("com.b", ""), app("com.c", "")];
+
+        fill(&mut apps, dir.path());
+
+        assert_eq!(apps[0].icon, "");
+        assert_eq!(apps[1].icon, dir.path().join("com.b.png").to_string_lossy());
+        assert_eq!(apps[2].icon, "");
+    }
+
+    #[test]
+    fn fill_no_pisa_el_icono_que_ya_traia_una_app_sin_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut apps = vec![app("com.a", "/otro/icono.png")];
+
+        fill(&mut apps, dir.path());
+
+        assert_eq!(apps[0].icon, "/otro/icono.png");
+    }
+
+    #[test]
+    fn collect_pngs_aplana_los_png_de_las_subcarpetas_y_deja_lo_demas() {
+        let from = tempfile::tempdir().unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let icons = from.path().join("icons");
+        let hondo = icons.join("mas/hondo");
+        std::fs::create_dir_all(&hondo).unwrap();
+        std::fs::write(icons.join("com.a.png"), b"a").unwrap();
+        std::fs::write(icons.join("com.b.png"), b"b").unwrap();
+        std::fs::write(icons.join("nota.txt"), b"n").unwrap();
+        std::fs::write(hondo.join("com.c.png"), b"c").unwrap();
+
+        collect_pngs(from.path(), into.path()).unwrap();
+
+        for nombre in ["com.a.png", "com.b.png", "com.c.png"] {
+            assert!(into.path().join(nombre).is_file(), "falta {nombre}");
+        }
+        assert_eq!(std::fs::read(into.path().join("com.c.png")).unwrap(), b"c");
+        assert!(!into.path().join("nota.txt").exists());
+        assert!(icons.join("nota.txt").is_file());
+        assert!(!icons.join("com.a.png").exists());
+        assert!(!icons.join("com.b.png").exists());
+        assert!(!hondo.join("com.c.png").exists());
+    }
+
+    #[test]
+    fn collect_pngs_con_una_carpeta_inexistente_devuelve_error() {
+        let into = tempfile::tempdir().unwrap();
+        assert!(collect_pngs(Path::new("/no/existe/vasak"), into.path()).is_err());
+    }
+
+    #[test]
+    fn el_dex_del_extractor_prefiere_la_variable_de_entorno() {
+        let _guarda = ENTORNO.lock().unwrap_or_else(|e| e.into_inner());
+        let previo = std::env::var_os("VASAK_CONNECT_ICON_DEX");
+        let dir = tempfile::tempdir().unwrap();
+        let dex = dir.path().join("custom.dex");
+        std::fs::write(&dex, b"dex").unwrap();
+        std::env::set_var("VASAK_CONNECT_ICON_DEX", &dex);
+
+        let resuelto = icon_extractor_dex();
+
+        match previo {
+            Some(v) => std::env::set_var("VASAK_CONNECT_ICON_DEX", v),
+            None => std::env::remove_var("VASAK_CONNECT_ICON_DEX"),
+        }
+        assert_eq!(resuelto, Some(dex));
+    }
+
+    #[test]
+    fn el_dex_del_extractor_con_la_variable_vacia_cae_al_del_arbol() {
+        let _guarda = ENTORNO.lock().unwrap_or_else(|e| e.into_inner());
+        let previo = std::env::var_os("VASAK_CONNECT_ICON_DEX");
+        std::env::set_var("VASAK_CONNECT_ICON_DEX", "");
+
+        let resuelto = icon_extractor_dex();
+
+        match previo {
+            Some(v) => std::env::set_var("VASAK_CONNECT_ICON_DEX", v),
+            None => std::env::remove_var("VASAK_CONNECT_ICON_DEX"),
+        }
+        let resuelto = resuelto.expect("debe encontrar el dex del árbol o el instalado");
+        assert!(resuelto.ends_with("icon-extractor.dex"));
+        assert!(resuelto.is_file());
     }
 }
