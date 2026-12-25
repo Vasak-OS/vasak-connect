@@ -7299,18 +7299,21 @@ mod tests {
     struct BusDePermisos {
         child: Option<std::process::Child>,
         servicio: Option<zbus::Connection>,
+        /// Lo que contesta el servicio de mentira; se puede cambiar en vivo
+        /// ([`BusDePermisos::set_respuesta`]).
+        respuesta: Arc<std::sync::atomic::AtomicBool>,
         _dir: std::path::PathBuf,
         previo: Option<std::ffi::OsString>,
     }
 
     struct PermisosFalso {
-        respuesta: bool,
+        respuesta: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[zbus::interface(name = "ar.net.vasak.os.Permissions")]
     impl PermisosFalso {
         fn check_permission(&self, _resource: &str, _detail: &str) -> bool {
-            self.respuesta
+            self.respuesta.load(Ordering::SeqCst)
         }
 
         #[zbus(signal)]
@@ -7347,6 +7350,7 @@ mod tests {
             return BusDePermisos {
                 child: None,
                 servicio: None,
+                respuesta: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 _dir: dir,
                 previo,
             };
@@ -7375,11 +7379,17 @@ mod tests {
             .unwrap();
         let direccion = direccion.trim().to_string();
         assert!(direccion.starts_with("unix:"), "dirección: {direccion:?}");
+        let respuesta = Arc::new(std::sync::atomic::AtomicBool::new(respuesta));
         let servicio = zbus::connection::Builder::address(direccion.as_str())
             .unwrap()
             .name("ar.net.vasak.os.Permissions")
             .unwrap()
-            .serve_at("/ar/net/vasak/os/Permissions", PermisosFalso { respuesta })
+            .serve_at(
+                "/ar/net/vasak/os/Permissions",
+                PermisosFalso {
+                    respuesta: respuesta.clone(),
+                },
+            )
             .unwrap()
             .build()
             .await
@@ -7388,6 +7398,7 @@ mod tests {
         BusDePermisos {
             child: Some(child),
             servicio: Some(servicio),
+            respuesta,
             _dir: dir,
             previo,
         }
@@ -8131,6 +8142,35 @@ mod tests {
     // al entrar: toda prueba que lo toque o que spawnee el watch toma `ENV_LOCK`.
 
     impl BusDePermisos {
+        /// Cambia lo que contesta `CheckPermission` desde ya.
+        fn set_respuesta(&self, concede: bool) {
+            self.respuesta.store(concede, Ordering::SeqCst);
+        }
+
+        /// El servicio se cae con el bus VIVO: suelta el nombre `ar.net.vasak.os.Permissions`
+        /// (el dueño pasa a `None`), como un `systemctl restart` de `vasak-permissions`.
+        /// El stream de señales del suscriptor NO se cierra (sigue conectado al bus).
+        async fn soltar_nombre(&self) {
+            let soltado = self
+                .servicio
+                .as_ref()
+                .unwrap()
+                .release_name("ar.net.vasak.os.Permissions")
+                .await
+                .unwrap();
+            assert!(soltado, "el servicio debía tener el nombre");
+        }
+
+        /// El servicio vuelve a tomar el nombre (el dueño pasa a `Some`).
+        async fn retomar_nombre(&self) {
+            self.servicio
+                .as_ref()
+                .unwrap()
+                .request_name("ar.net.vasak.os.Permissions")
+                .await
+                .unwrap();
+        }
+
         /// Mata el `dbus-daemon`: la conexión del suscriptor se cae y su stream se cierra.
         fn matar(&mut self) {
             if let Some(child) = self.child.as_mut() {
@@ -8343,5 +8383,160 @@ mod tests {
         );
         assert!(soltar, "y se pidió soltar los botones");
         drop(bus);
+    }
+
+    // ── Reinicio del servicio de permisos con el bus vivo, y revocación por señal ──
+
+    #[tokio::test]
+    async fn al_caerse_el_servicio_de_permisos_con_el_bus_vivo_no_se_inyecta_mas() {
+        // El camino más común de interrupción: `vasak-permissions` se reinicia pero el
+        // `dbus-daemon` sigue arriba, así que el stream de señales NO se cierra. La
+        // compuerta tiene que bajar igual, por el cambio de dueño del nombre.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let arranco_sano = esperar_salud(true).await;
+
+        bus.soltar_nombre().await;
+        let quedo_ciego = esperar_salud(false).await;
+        let evento = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        let cache = cache_de(&state, "a").await;
+        let boton = tiene_boton_apretado(&*state.lock().await, "a");
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(arranco_sano, "control: el watch arranca sano");
+        assert!(
+            quedo_ciego,
+            "al desaparecer el dueño del nombre la salud debe bajar aunque el bus siga vivo"
+        );
+        assert!(
+            matches!(evento, InputAdmission::Done),
+            "con el servicio caído el evento se descarta, no se inyecta"
+        );
+        assert!(!boton, "y no se registra un press");
+        assert_eq!(
+            cache,
+            Some(true),
+            "caer el servicio no toca la concesión: sólo se cierra la inyección"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn al_volver_el_servicio_de_permisos_denegado_se_reconcilia_antes_de_sanar() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let arranco_sano = esperar_salud(true).await;
+        // Con el maestro concediendo, el arranque no corta nada.
+        let antes = cache_de(&state, "a").await;
+
+        // El servicio se cae, y mientras estaba caído el maestro pasó a denegado.
+        bus.soltar_nombre().await;
+        let ciego = esperar_salud(false).await;
+        bus.set_respuesta(false);
+        bus.retomar_nombre().await;
+        let sano_de_nuevo = esperar_salud(true).await;
+        // En cuanto se ve sano, la reconciliación ya cortó la sesión.
+        let cache = cache_de(&state, "a").await;
+        let soltar = se_pidio_soltar(&release);
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(arranco_sano && ciego, "control: sano, luego ciego");
+        assert_eq!(antes, Some(true), "control: el arranque no cortó");
+        assert!(sano_de_nuevo, "al volver el servicio el watch se re-sana");
+        assert_eq!(
+            cache,
+            Some(false),
+            "la revocación ocurrida durante la caída se corta ANTES de volver a sano"
+        );
+        assert!(soltar, "y se pidió soltar los botones");
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn la_senal_del_maestro_input_corta_una_sesion_concedida_que_el_arranque_dejo_viva() {
+        // Aísla el camino de la señal: el maestro arranca concediendo, así que la
+        // reconciliación de arranque NO corta; sólo `PermissionChanged` puede hacerlo.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let sano = esperar_salud(true).await;
+        let tras_arranque = cache_de(&state, "a").await;
+        let soltar_tras_arranque = se_pidio_soltar(&release);
+
+        // El maestro se revoca y el servicio avisa con la señal.
+        bus.set_respuesta(false);
+        bus.emitir_cambio("input").await;
+        let cortado = tokio::time::timeout(Duration::from_secs(10), async {
+            while cache_de(&state, "a").await != Some(false) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let soltar = se_pidio_soltar(&release);
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(sano, "control: el watch se declara sano");
+        assert_eq!(
+            tras_arranque,
+            Some(true),
+            "control: el arranque con el maestro concediendo no corta"
+        );
+        assert!(!soltar_tras_arranque, "control: nada se soltó todavía");
+        assert!(
+            cortado.is_ok(),
+            "la señal de `input` debía cortar la sesión"
+        );
+        assert!(soltar, "y se pidió soltar los botones");
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn un_recheck_con_el_connect_colgado_concluye_no_disponible() {
+        // Un socket que acepta la conexión pero nunca contesta el handshake: el connect de
+        // `Connection::system()` queda colgado ANTES de cualquier timeout per-intento.
+        let _env = ENV_LOCK.lock().await;
+        let dir = scratch_dir("connect-colgado");
+        let _escucha = std::os::unix::net::UnixListener::bind(dir.join("colgado")).unwrap();
+        let previo = std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS");
+        std::env::set_var(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/colgado", dir.display()),
+        );
+
+        let veredicto = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::permiso::recheck_input_master(""),
+        )
+        .await;
+
+        match previo {
+            Some(v) => std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", v),
+            None => std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(veredicto, Ok(crate::permiso::InputPermission::Unavailable)),
+            "un connect colgado debe acotarse y concluir Unavailable, no colgar: {veredicto:?}"
+        );
     }
 }
