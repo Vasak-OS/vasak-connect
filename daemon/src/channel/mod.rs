@@ -2361,6 +2361,14 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
         .receive_permission_changed()
         .await
         .map_err(|e| format!("no se pudo suscribir a PermissionChanged: {e}"))?;
+    // Reconciliar UNA vez recién suscripto: las señales de D-Bus no son durables, así
+    // que una revocación caída durante la interrupción de la suscripción o entre
+    // reintentos se perdió y dejaría una sesión con `input_granted=Some(true)` admitiendo
+    // entrada (bypass). Va DESPUÉS de suscribir y ANTES del loop a propósito: suscribir →
+    // reconciliar → procesar no deja ventana (lo perdido se reconcilia acá, lo posterior
+    // llega por el stream); si fuera antes de suscribir, quedaría una ventana entre
+    // reconciliar y suscribir por donde una revocación podría colarse sin verse.
+    apply_master_input_revocation(state).await;
     while let Some(signal) = stream.next().await {
         let Ok(args) = signal.args() else {
             continue;
