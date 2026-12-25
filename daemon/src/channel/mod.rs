@@ -25,6 +25,7 @@ use ring::agreement;
 use ring::rand::SystemRandom;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::ChildStdout;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::time::{interval, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -33,10 +34,11 @@ use tokio_util::codec::FramedRead;
 use tracing::{debug, info, warn};
 use vasak_connect_protocol::wire::{
     BatteryStatus, DeviceKind, FileOffer, MediaAction, Message, PeerInfo, PowerAction,
-    PROTOCOL_VERSION,
+    ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
 };
+use vasak_connect_protocol::SecondScreenState;
 
-use crate::{notify, State};
+use crate::{notify, screencast, wayfire_ipc, State};
 use identity::Identity;
 use pure::{
     admit_session, advance_pairing, derive_sas, device_id_from_fingerprint, evaluate_peer_cert,
@@ -57,6 +59,10 @@ static NEXT_PART_ID: AtomicU64 = AtomicU64::new(0);
 /// Numerador de envíos: da a cada transferencia saliente un id único con el que
 /// el panel correlaciona las señales de progreso y de fin.
 static NEXT_SEND_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Numerador de flujos de segunda pantalla: le da a cada `ScreencastOffer` un id
+/// único con el que se casa su `ScreencastStop`.
+static NEXT_SCREENCAST_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Cada cuánto se manda un `Ping` para mantener viva la sesión y notar un corte
 /// que el socket todavía no reportó.
@@ -125,6 +131,55 @@ const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
 /// suspender/bloquear es raro y de cara a la persona; una acción de más mientras
 /// hay otra en curso se descarta en vez de encolarse.
 const MAX_CONCURRENT_POWER_CONTROLS: usize = 1;
+
+/// Tope de arranques de segunda pantalla en vuelo a la vez. Como la energía, cada
+/// pedido se resuelve en su propia tarea (para no frenar el bucle de recepción
+/// mientras se consulta el permiso, que puede tener un diálogo abierto), y sin tope
+/// un par pareado podría disparar una ráfaga de tareas y de diálogos. Con uno basta:
+/// de todos modos se transmite una sola pantalla a la vez; un pedido de más mientras
+/// hay otro en curso se descarta en vez de encolarse.
+const MAX_CONCURRENT_SECOND_SCREENS: usize = 1;
+
+/// Cuánto se espera a que el teléfono se conecte al puerto del flujo de video antes
+/// de darlo por fallido. Mismo criterio que [`SEND_ACCEPT_TIMEOUT`]: el teléfono
+/// disca apenas recibe el `ScreencastOffer`, así que es un plazo generoso, no la
+/// demora esperada; si el teléfono no se conecta, esto libera el puerto, el helper
+/// y la salida headless en vez de dejarlos tomados.
+const SCREENCAST_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tope del largo de un marco de video del helper. Un marco MJPEG de una pantalla
+/// grande con poca compresión ronda el MiB; 16 MiB es holgado y acota lo que se
+/// reserva a partir del largo que anuncia el helper (que es nuestro, pero igual se
+/// valida para no reservar sin límite si se corrompe).
+const MAX_SCREENCAST_FRAME: usize = 16 * 1024 * 1024;
+
+/// Rango admitido para el lado de la salida headless de la segunda pantalla, en
+/// píxeles. El pedido llega de la red (el teléfono) o de un método D-Bus local, y
+/// las dimensiones terminan en `wayfire/create-headless-output`: sin acotarlas, un
+/// par pareado y con permiso —o una app local— podría pedir `4e9 × 4e9` y hacer que
+/// el compositor intente asignar y colapse (DoS de la sesión). Un panel de teléfono
+/// no pasa de ~3200×1440; 16384 es un tope duro holgado por si entra un escritorio.
+const SCREENCAST_MIN_SIDE: u32 = 1;
+const SCREENCAST_MAX_SIDE: u32 = 16384;
+
+/// Tope del **área** de la salida headless, en píxeles. Acota la memoria por marco
+/// aunque cada lado esté en rango (16384×16384 = ~268 Mpx = ~800 MiB de RGB sin
+/// comprimir: un DoS de memoria). 8192×4608 ≈ 37,7 Mpx cubre de sobra una pantalla de
+/// teléfono o un escritorio grande.
+const SCREENCAST_MAX_AREA: u64 = 8192 * 4608;
+
+/// Rango admitido para el refresco pedido, en milihercios (60000 = 60 Hz). Acota un
+/// refresco absurdo que se usa como **cadencia del stream** (no se fija el modo de la
+/// salida; eso lo da Wayfire por defecto, ver least-privilege): de 1 Hz a 360 Hz.
+const SCREENCAST_MIN_REFRESH_MHZ: u32 = 1_000;
+const SCREENCAST_MAX_REFRESH_MHZ: u32 = 360_000;
+
+/// Versión de protocolo mínima que entiende la segunda pantalla: se introdujo en la
+/// 5 ([`PROTOCOL_VERSION`]). Hoy `verify_hello` ya exige igualdad exacta de versión
+/// en el handshake, así que un par conectado es por fuerza v5; este gate explícito lo
+/// deja honesto y a prueba de que, si mañana la compatibilidad admite un rango, no se
+/// le ofrezca la segunda pantalla a un par que no la conoce.
+const SCREENCAST_MIN_PROTOCOL_VERSION: u16 = 5;
 
 /// Cuánto se espera a que el par se conecte al puerto de carga de un envío antes
 /// de darlo por fallido. Un par pareado disca apenas recibe el `FileOffer` (como
@@ -224,6 +279,11 @@ pub struct ChannelRuntime {
     /// permiso antes de spawnear la tarea de autorización, y ésta lo sostiene
     /// hasta terminar.
     power_controls: Arc<Semaphore>,
+    /// Acota los arranques de segunda pantalla en vuelo (ver
+    /// [`MAX_CONCURRENT_SECOND_SCREENS`]). El brazo de `ScreencastRequest` toma un
+    /// permiso antes de spawnear la tarea de autorización, y ésta lo sostiene hasta
+    /// terminar de arrancar o fallar.
+    second_screens: Arc<Semaphore>,
     /// Cuándo se mostró el último aviso de pareo entrante. Global a propósito: un
     /// par sin parear puede disparar el handshake a repetición y ciclar certs para
     /// reaparecer como sesiones nuevas, así que el throttle no puede ser por par.
@@ -421,6 +481,7 @@ pub async fn run(connection: zbus::Connection, state: Arc<Mutex<State>>) {
             commands: command_tx,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             power_controls: Arc::new(Semaphore::new(MAX_CONCURRENT_POWER_CONTROLS)),
+            second_screens: Arc::new(Semaphore::new(MAX_CONCURRENT_SECOND_SCREENS)),
             last_pair_prompt: None,
             connection: Some(connection.clone()),
         });
@@ -819,6 +880,9 @@ async fn handle_session<S>(
             }
         }
     }
+    // Si este par tenía una segunda pantalla, se corta: su destino (el teléfono) se
+    // fue, y el puente seguiría reportándose ocupado y la salida headless tomada.
+    stop_screencast_if_device(&state, &connection, &device_id).await;
     emit_peer_changed(&connection).await;
     info!(%device_id, "sesión del canal cerrada");
 }
@@ -1166,6 +1230,69 @@ where
             debug!(%device_id, %id, ok, "el par informó el resultado de un envío");
             true
         }
+        Message::ScreencastRequest(request) => {
+            // El teléfono pide ser una segunda pantalla. Como la energía, es
+            // sensible (transmite lo que haya en esa salida) y pasa, además del
+            // pareo, por un permiso por capacidad revocable. Sin parear ni se
+            // consulta el permiso: se ignora en silencio. La consulta del permiso
+            // y el arranque (crear la salida headless, lanzar el helper, abrir el
+            // puerto) pueden tardar —puede haber un diálogo abierto— y **no deben
+            // frenar el bucle de recepción**, que tiene que seguir atendiendo el
+            // keepalive y el cierre. Por eso se resuelve en una tarea aparte, con
+            // el pareo re-verificado DESPUÉS del permiso (TOCTOU), igual que la
+            // energía.
+            //
+            // Gate de versión: la segunda pantalla existe desde la v5. Un par de una
+            // versión menor no conoce el `ScreencastOffer`, así que no se le ofrece
+            // (hoy `verify_hello` ya lo garantiza, pero el gate lo deja explícito).
+            if peer.protocol_version < SCREENCAST_MIN_PROTOCOL_VERSION {
+                debug!(
+                    %device_id,
+                    version = peer.protocol_version,
+                    "ScreencastRequest de un par que no habla v5: no se ofrece"
+                );
+                return true;
+            }
+            if session_paired(state, device_id).await {
+                if let Some(permit) = second_screen_permit(state).await {
+                    tokio::spawn(authorize_and_start_screencast(
+                        request,
+                        pure::sanitize_peer_name(&peer.name),
+                        device_id.to_string(),
+                        session_id,
+                        fingerprint.to_string(),
+                        state.clone(),
+                        connection.clone(),
+                        permit,
+                    ));
+                } else {
+                    debug!(%device_id, "ya hay un arranque de segunda pantalla en curso: se descarta");
+                }
+            }
+            true
+        }
+        // El `ScreencastOffer` lo manda **el escritorio** al teléfono, nunca al
+        // revés. Si llega acá, es un par confundido o malicioso: se registra y se
+        // ignora sin cerrar la sesión.
+        Message::ScreencastOffer { id, .. } => {
+            debug!(%device_id, %id, "se ignora un ScreencastOffer entrante (sólo lo manda el escritorio)");
+            true
+        }
+        Message::ScreencastStop { id } => {
+            // El teléfono corta su segunda pantalla. Hay que **autenticar** quién la
+            // corta: el id `screencast-<pid>-<contador>` es adivinable, así que sin
+            // esto un par sin parear —o un segundo teléfono pareado— podría cortar la
+            // pantalla de otro. Se exige el pareo Y que el flujo activo sea de **este**
+            // par y de **este** id (`stop_if_id_and_device`): un stop con el id
+            // correcto desde un par ajeno o no pareado no corta nada. No se le reenvía
+            // el stop al par: fue él quien lo pidió.
+            if session_paired(state, device_id).await {
+                stop_screencast_by_id_and_device(state, connection, &id, device_id).await;
+            } else {
+                debug!(%device_id, %id, "ScreencastStop de un par sin parear: se ignora");
+            }
+            true
+        }
         // Un segundo `Hello` en la misma sesión no tiene sentido (ya se consumió en
         // el handshake); se ignora sin cerrar.
         Message::Hello(_) => true,
@@ -1253,6 +1380,17 @@ async fn power_control_permit(
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {
     let guard = state.lock().await;
     let semaphore = guard.channel.as_ref()?.power_controls.clone();
+    semaphore.try_acquire_owned().ok()
+}
+
+/// Toma un permiso del semáforo de segunda pantalla, o `None` si ya hay un arranque
+/// en curso ([`MAX_CONCURRENT_SECOND_SCREENS`]) o no hay canal. No espera: un pedido
+/// de más se descarta en vez de encolarse.
+async fn second_screen_permit(
+    state: &Arc<Mutex<State>>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let guard = state.lock().await;
+    let semaphore = guard.channel.as_ref()?.second_screens.clone();
     semaphore.try_acquire_owned().ok()
 }
 
@@ -2582,6 +2720,560 @@ async fn apply_power_control(action: PowerAction) {
     }
 }
 
+// ── Segunda pantalla (screencast) ────────────────────────────────────────────
+//
+// La segunda pantalla transmite una salida headless del escritorio a un teléfono
+// pareado como pantalla extendida. La inician dos vías que convergen en
+// `start_second_screen_stream`: el teléfono (un `ScreencastRequest` por el canal, que
+// entra por `authorize_and_start_screencast` —es quien conoce su geometría y
+// densidad—) y el escritorio (el método de D-Bus `start_second_screen`, por
+// `request_second_screen`, p. ej. un botón del panel). `start_second_screen_stream`
+// crea la salida headless, lanza el helper de captura y abre el puerto TLS por donde
+// el teléfono lee los marcos. El puente que maneja el helper vive en
+// `State::second_screen` (patrón de `webcam`); acá sólo se lo arranca, se sirve el
+// flujo y se lo corta, destruyendo la salida headless y avisando por D-Bus. El
+// escritorio además la corta y consulta su estado por D-Bus
+// (`stop_second_screen`/`second_screen_state`).
+
+/// Resuelve un `ScreencastRequest` que empujó el teléfono: chequea el permiso por
+/// capacidad (`second-screen`), re-verifica el pareo (TOCTOU) y, si pasa, arranca la
+/// segunda pantalla. Corre en su propia tarea para no frenar el bucle de recepción
+/// mientras el permiso espera un diálogo. Gemela de [`authorize_and_apply_power`].
+#[allow(clippy::too_many_arguments)]
+async fn authorize_and_start_screencast(
+    request: ScreencastRequest,
+    detalle: String,
+    device_id: String,
+    session_id: u64,
+    fingerprint: String,
+    state: Arc<Mutex<State>>,
+    connection: zbus::Connection,
+    // El permiso del semáforo de segunda pantalla: se sostiene mientras dura esta
+    // tarea (consulta del permiso + arranque) y se suelta al terminar. No se usa;
+    // sólo se retiene para acotar los arranques en vuelo.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let granted = crate::permiso::puede(crate::permiso::SECOND_SCREEN, &detalle)
+        .await
+        .is_ok();
+    let still_paired = session_still_paired(&state, &device_id, session_id).await;
+    if !pure::decide_incoming_screencast(still_paired, granted) {
+        debug!(%device_id, "segunda pantalla: permiso denegado/no consultable o par ya no pareado: no se arranca");
+        return;
+    }
+    if let Err(err) = start_second_screen_stream(
+        &state,
+        &connection,
+        &device_id,
+        session_id,
+        request.width,
+        request.height,
+        request.refresh_mhz,
+        request.density,
+        fingerprint,
+    )
+    .await
+    {
+        debug!(%device_id, %err, "no se pudo arrancar la segunda pantalla");
+    }
+}
+
+/// Valida la geometría pedida para una segunda pantalla antes de tocar Wayfire o
+/// lanzar el helper. El pedido llega de afuera (lo manda el teléfono por el canal, o
+/// el escritorio por el método de D-Bus), así que se acota acá, en el punto único por
+/// el que pasan las dos vías, antes de crear nada: dimensiones fuera de
+/// `[SCREENCAST_MIN_SIDE, SCREENCAST_MAX_SIDE]` por lado, un **área** sobre
+/// [`SCREENCAST_MAX_AREA`] (un cuadro de 16384×16384 son ~800 MiB de RGB: DoS de
+/// memoria aunque cada lado pase), un refresco fuera de banda o una densidad cero se
+/// rechazan sin crear la salida headless ni spawnear nada. Pura para poder probar los
+/// bordes sin Wayfire.
+fn validate_screencast_geometry(
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    density: u32,
+) -> Result<(), String> {
+    if !(SCREENCAST_MIN_SIDE..=SCREENCAST_MAX_SIDE).contains(&width)
+        || !(SCREENCAST_MIN_SIDE..=SCREENCAST_MAX_SIDE).contains(&height)
+    {
+        return Err(format!(
+            "dimensiones de segunda pantalla fuera de rango: {width}×{height} \
+             (válido {SCREENCAST_MIN_SIDE}..={SCREENCAST_MAX_SIDE} por lado)"
+        ));
+    }
+    // El área acota la memoria por marco aunque cada lado esté en rango: un cuadro
+    // alargado válido por lado (16384×1) pasa, pero 16384×16384 no. `u64` para que el
+    // producto no desborde.
+    let area = width as u64 * height as u64;
+    if area > SCREENCAST_MAX_AREA {
+        return Err(format!(
+            "área de segunda pantalla fuera de rango: {width}×{height} = {area} px \
+             (tope {SCREENCAST_MAX_AREA})"
+        ));
+    }
+    if !(SCREENCAST_MIN_REFRESH_MHZ..=SCREENCAST_MAX_REFRESH_MHZ).contains(&refresh_mhz) {
+        return Err(format!(
+            "refresco de segunda pantalla fuera de rango: {refresh_mhz} mHz \
+             (válido {SCREENCAST_MIN_REFRESH_MHZ}..={SCREENCAST_MAX_REFRESH_MHZ})"
+        ));
+    }
+    if density == 0 {
+        return Err("densidad de segunda pantalla inválida: 0".to_string());
+    }
+    Ok(())
+}
+
+/// Arranca una segunda pantalla hacia un par pareado: valida la geometría, crea la
+/// salida headless, lanza el helper de captura, abre el puerto TLS del flujo, le
+/// ofrece el video al teléfono por el canal de control y deja una tarea sirviendo los
+/// marcos. Emite la señal de D-Bus al quedar activa. Es el punto único donde
+/// convergen la vía del teléfono ([`authorize_and_start_screencast`]) y la del
+/// escritorio ([`request_second_screen`]); el permiso ya se chequeó en esas capas,
+/// acá no se vuelve a pedir, pero la geometría sí se acota acá para las dos.
+///
+/// Si algo falla después de crear la salida o arrancar el helper, se limpia lo
+/// hecho (se destruye la salida, se corta el helper) para no dejar recursos
+/// tomados.
+#[allow(clippy::too_many_arguments)]
+async fn start_second_screen_stream(
+    state: &Arc<Mutex<State>>,
+    connection: &zbus::Connection,
+    device_id: &str,
+    session_id: u64,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    density: u32,
+    expected_fingerprint: String,
+) -> Result<(), String> {
+    // 0) Acotar la geometría que llegó de afuera ANTES de tocar Wayfire o lanzar el
+    //    helper: sin esto, un pedido con dimensiones absurdas haría que el compositor
+    //    intente asignar y colapse. Cubre las dos vías (red y D-Bus), que convergen
+    //    acá.
+    validate_screencast_geometry(width, height, refresh_mhz, density)?;
+
+    // 1) La salida headless, por el socket IPC de Wayfire (sin allowlist). Si no se
+    //    puede crear, no hay nada que limpiar todavía.
+    let output = wayfire_ipc::create_headless_output(width, height)
+        .await
+        .map_err(|err| format!("no se pudo crear la salida headless: {err}"))?;
+
+    // 2) Id del flujo, con el que se casa el `ScreencastStop`.
+    let id = format!(
+        "screencast-{}-{}",
+        std::process::id(),
+        NEXT_SCREENCAST_ID.fetch_add(1, Ordering::Relaxed)
+    );
+
+    // 3) El helper de captura, bajo el candado (el puente vive en `State`). Si ya
+    //    hay una segunda pantalla (o no), el `start` decide; si rebota por ocupado,
+    //    hay que destruir la salida recién creada.
+    let stdout = {
+        let mut guard = state.lock().await;
+        guard.second_screen.start(screencast::StartParams {
+            device_id: device_id.to_string(),
+            id: id.clone(),
+            output: output.clone(),
+            width,
+            height,
+            refresh_mhz,
+            density,
+        })
+    };
+    let stdout = match stdout {
+        Ok(stdout) => stdout,
+        Err(err) => {
+            if let Err(e) = wayfire_ipc::destroy_headless_output(&output).await {
+                debug!(output = %output, error = %e, "no se pudo destruir la salida headless tras fallar el arranque");
+            }
+            return Err(format!("no se pudo lanzar el helper de captura: {err}"));
+        }
+    };
+
+    // 4) Lo que queda (puerto, oferta, tarea que sirve). Si falla, se corta el
+    //    helper y se destruye la salida: no se deja una captura corriendo a ciegas.
+    if let Err(err) = offer_and_serve_screencast(
+        state,
+        connection,
+        device_id,
+        session_id,
+        &id,
+        expected_fingerprint,
+        stdout,
+    )
+    .await
+    {
+        let stopped = {
+            let mut guard = state.lock().await;
+            guard.second_screen.stop_if_id(&id).await
+        };
+        if let Some(stopped) = stopped {
+            if let Err(e) = wayfire_ipc::destroy_headless_output(&stopped.output).await {
+                debug!(output = %stopped.output, error = %e, "no se pudo destruir la salida headless tras fallar la oferta");
+            }
+        }
+        return Err(err);
+    }
+
+    // 5) Quedó activa: avisar por D-Bus para que el panel la muestre.
+    let announced = { state.lock().await.second_screen.state() };
+    emit_second_screen_changed(connection, announced).await;
+    info!(%device_id, %id, %output, "segunda pantalla iniciada");
+    Ok(())
+}
+
+/// Abre el puerto TLS del flujo de video, le anuncia el `ScreencastOffer` al par por
+/// la sesión de control (re-chequeando el pareo bajo el candado) y arranca la tarea
+/// que sirve los marcos. El `stdout` del helper se lo lleva esa tarea.
+#[allow(clippy::too_many_arguments)]
+async fn offer_and_serve_screencast(
+    state: &Arc<Mutex<State>>,
+    connection: &zbus::Connection,
+    device_id: &str,
+    session_id: u64,
+    id: &str,
+    expected_fingerprint: String,
+    stdout: ChildStdout,
+) -> Result<(), String> {
+    // Identidad del canal para el TLS del puerto de video (mismo config de servidor
+    // que el control y que la carga de archivos: presenta nuestra identidad y exige
+    // el cert del cliente).
+    let identity = {
+        let guard = state.lock().await;
+        guard.channel.as_ref().map(|ch| ch.identity.clone())
+    }
+    .ok_or("el canal no está activo")?;
+    let server_cfg = transport::server_config(&identity)
+        .map_err(|err| format!("configuración TLS del flujo inválida: {err}"))?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind(("0.0.0.0", 0))
+        .await
+        .map_err(|err| format!("no se pudo abrir el puerto del flujo: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("no se pudo leer el puerto del flujo: {err}"))?
+        .port();
+
+    // Anunciar el flujo por la sesión de control, re-chequeando que el par siga
+    // pareado y que sea la misma sesión: entre el chequeo del permiso y acá pudo
+    // desparearse o entrar un reemplazo. Si ya no está, se corta sin spawnear: el
+    // puerto se suelta y el llamador limpia el helper y la salida.
+    {
+        let guard = state.lock().await;
+        let ch = guard.channel.as_ref().ok_or("el canal no está activo")?;
+        let session = ch
+            .sessions
+            .get(device_id)
+            .filter(|session| session.paired && session.session_id == session_id)
+            .ok_or("el par se desapareó mientras se preparaba la segunda pantalla")?;
+        if session
+            .outbound
+            .send(Outbound::Send(Message::ScreencastOffer {
+                id: id.to_string(),
+                payload_port: port,
+                codec: ScreencastCodec::Mjpeg,
+            }))
+            .is_err()
+        {
+            return Err("no se pudo avisar al par de la segunda pantalla".into());
+        }
+    }
+
+    tokio::spawn(serve_screencast(
+        stdout,
+        listener,
+        acceptor,
+        expected_fingerprint,
+        device_id.to_string(),
+        id.to_string(),
+        state.clone(),
+        connection.clone(),
+    ));
+    Ok(())
+}
+
+/// Sirve el flujo de video: espera a que el teléfono se conecte al puerto, verifica
+/// que presente la misma huella fijada y le reenvía los marcos del helper hasta que
+/// el flujo termina (el teléfono se va, el helper muere o se corta la pantalla). Al
+/// terminar, corta la segunda pantalla si sigue siendo la de este `id` —destruyendo
+/// la salida headless y avisando por D-Bus—. Corre en su propia tarea.
+#[allow(clippy::too_many_arguments)]
+async fn serve_screencast(
+    mut stdout: ChildStdout,
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    expected_fingerprint: String,
+    device_id: String,
+    id: String,
+    state: Arc<Mutex<State>>,
+    connection: zbus::Connection,
+) {
+    match serve_screencast_once(&mut stdout, &listener, &acceptor, &expected_fingerprint).await {
+        Ok(()) => info!(%device_id, %id, "la segunda pantalla terminó"),
+        Err(err) => debug!(%device_id, %id, %err, "la segunda pantalla terminó con error"),
+    }
+    // El `stdout` del helper se cierra al salir de esta función (lo suelta el
+    // `drop`), lo que corta el helper por `kill_on_drop` si seguía vivo. La limpieza
+    // de la salida headless y el aviso por D-Bus los hace el corte por id.
+    stop_screencast_by_id(&state, &connection, &id).await;
+}
+
+/// Acepta la conexión del teléfono al puerto del flujo, cierra el pinning (la misma
+/// huella fijada que el par pareado) y le reenvía los marcos. Simétrico a
+/// [`serve_file_once`]: allá se manda un archivo de largo conocido, acá un flujo
+/// abierto de marcos JPEG.
+async fn serve_screencast_once(
+    stdout: &mut ChildStdout,
+    listener: &TcpListener,
+    acceptor: &TlsAcceptor,
+    expected_fingerprint: &str,
+) -> Result<(), String> {
+    let (tcp, _addr) = timeout(SCREENCAST_ACCEPT_TIMEOUT, listener.accept())
+        .await
+        .map_err(|_| "el teléfono no se conectó al puerto del flujo a tiempo".to_string())?
+        .map_err(|err| format!("no se pudo aceptar la conexión del flujo: {err}"))?;
+    let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+        .await
+        .map_err(|_| "el teléfono no completó el TLS del flujo a tiempo".to_string())?
+        .map_err(|err| format!("handshake del flujo fallido: {err}"))?;
+
+    let presented = {
+        let (_, server_conn) = tls.get_ref();
+        peer_fingerprint(server_conn.peer_certificates())
+    };
+    match presented {
+        Some(fp) if pure::fingerprints_equal(&fp, expected_fingerprint) => {}
+        _ => return Err("el teléfono presentó otro certificado que el fijado".into()),
+    }
+
+    forward_screencast_frames(stdout, &mut tls).await?;
+    // Cerrar el lado de escritura para que el teléfono vea el fin del flujo.
+    let _ = timeout(WRITE_TIMEOUT, tls.shutdown()).await;
+    Ok(())
+}
+
+/// Reenvía marcos del helper al teléfono, tal cual: lee el prefijo de largo de 4
+/// bytes big-endian y el cuerpo, y los escribe enteros en el otro socket. El helper
+/// es nuestro, pero el largo se valida igual contra [`MAX_SCREENCAST_FRAME`] para no
+/// reservar sin tope si se corrompe. Un EOF en un borde de marco es el fin normal
+/// del flujo (el helper se fue o lo cortaron), no un error.
+async fn forward_screencast_frames<R, W>(reader: &mut R, writer: &mut W) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut header = [0u8; 4];
+    loop {
+        match reader.read_exact(&mut header).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(format!("no se pudo leer el marco del helper: {err}")),
+        }
+        let len = pure::frame_len(header);
+        if len == 0 || len > MAX_SCREENCAST_FRAME {
+            return Err(format!(
+                "el helper anunció un marco de {len} bytes (tope {MAX_SCREENCAST_FRAME})"
+            ));
+        }
+        let mut body = vec![0u8; len];
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|err| format!("el flujo del helper se cortó en medio de un marco: {err}"))?;
+        // El marco se reenvía entero —prefijo y cuerpo— tal cual lo espera el
+        // teléfono (el mismo enmarcado del canal de control).
+        match timeout(WRITE_TIMEOUT, async {
+            writer.write_all(&header).await?;
+            writer.write_all(&body).await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(format!("el teléfono se desconectó del flujo: {err}")),
+            Err(_) => return Err("el flujo no avanzó a tiempo".into()),
+        }
+    }
+}
+
+/// Corta la segunda pantalla si la activa es la de este `id`, destruye la salida
+/// headless y avisa por D-Bus. La usa la tarea que sirve al terminar su propio flujo,
+/// que conoce su id (no hay par ajeno que autenticar ahí).
+async fn stop_screencast_by_id(state: &Arc<Mutex<State>>, connection: &zbus::Connection, id: &str) {
+    let stopped = {
+        let mut guard = state.lock().await;
+        guard.second_screen.stop_if_id(id).await
+    };
+    finish_screencast_teardown(state, connection, stopped).await;
+}
+
+/// Corta la segunda pantalla si la activa es de **este par** y **este id**, destruye
+/// la salida headless y avisa por D-Bus. Es el camino autenticado de un
+/// `ScreencastStop` que llega por la red: exige el `device_id` además del id (que es
+/// adivinable), así un par ajeno no corta la pantalla de otro. No se le reenvía el
+/// stop al par: fue él quien lo pidió.
+async fn stop_screencast_by_id_and_device(
+    state: &Arc<Mutex<State>>,
+    connection: &zbus::Connection,
+    id: &str,
+    device_id: &str,
+) {
+    let stopped = {
+        let mut guard = state.lock().await;
+        guard
+            .second_screen
+            .stop_if_id_and_device(id, device_id)
+            .await
+    };
+    finish_screencast_teardown(state, connection, stopped).await;
+}
+
+/// Corta la segunda pantalla si la activa es la de este par. La usa la limpieza al
+/// cerrarse la sesión del canal con ese `device_id`.
+async fn stop_screencast_if_device(
+    state: &Arc<Mutex<State>>,
+    connection: &zbus::Connection,
+    device_id: &str,
+) {
+    let stopped = {
+        let mut guard = state.lock().await;
+        guard.second_screen.stop_if_device(device_id).await
+    };
+    finish_screencast_teardown(state, connection, stopped).await;
+}
+
+/// Termina el corte de una segunda pantalla: destruye la salida headless y emite la
+/// señal de D-Bus con el estado nuevo. No hace nada si no se cortó ninguna.
+async fn finish_screencast_teardown(
+    state: &Arc<Mutex<State>>,
+    connection: &zbus::Connection,
+    stopped: Option<screencast::Stopped>,
+) {
+    let Some(stopped) = stopped else {
+        return;
+    };
+    if let Err(err) = wayfire_ipc::destroy_headless_output(&stopped.output).await {
+        debug!(output = %stopped.output, %err, "no se pudo destruir la salida headless al cortar");
+    }
+    let announced = { state.lock().await.second_screen.state() };
+    emit_second_screen_changed(connection, announced).await;
+}
+
+/// Arranca una segunda pantalla pedida desde el escritorio (el método de D-Bus
+/// `start_second_screen`, p. ej. un botón del panel) hacia un par pareado y
+/// conectado. Dos protecciones, para que no la dispare cualquier código del webview
+/// sin intención:
+///
+/// * **Exige un par pareado con sesión viva**: busca la sesión de ese `device_id` y
+///   la filtra por `paired`; si no hay ninguna, devuelve error **sin** crear la
+///   salida headless (el mismo chequeo de confianza que la vía del teléfono). Como
+///   toda sesión abierta pasó `verify_hello` (igualdad exacta de versión), ese par es
+///   por fuerza v5, así que el gate de versión de la vía de red queda cubierto acá por
+///   construcción.
+/// * **Acota la geometría**: delega en [`start_second_screen_stream`], que valida con
+///   [`validate_screencast_geometry`] (lados, área, refresco, densidad) antes de tocar
+///   Wayfire o lanzar el helper —el mismo punto único que la vía del teléfono—.
+///
+/// El permiso por capacidad (`second-screen`) ya lo chequeó el método de D-Bus (como
+/// `start_webcam`), así que acá no se vuelve a pedir.
+pub async fn request_second_screen(
+    state: &Arc<Mutex<State>>,
+    device_id: &str,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    density: u32,
+) -> Result<(), String> {
+    let (session_id, fingerprint, connection) = {
+        let guard = state.lock().await;
+        let ch = guard.channel.as_ref().ok_or("el canal no está activo")?;
+        let session = ch
+            .sessions
+            .get(device_id)
+            .filter(|session| session.paired)
+            .ok_or("no hay un par pareado y conectado con ese id")?;
+        let connection = ch
+            .connection
+            .clone()
+            .ok_or("el canal no tiene conexión de D-Bus")?;
+        (session.session_id, session.fingerprint.clone(), connection)
+    };
+    start_second_screen_stream(
+        state,
+        &connection,
+        device_id,
+        session_id,
+        width,
+        height,
+        refresh_mhz,
+        density,
+        fingerprint,
+    )
+    .await
+}
+
+/// Corta la segunda pantalla activa desde el escritorio (el método de D-Bus
+/// `stop_second_screen`). Destruye la salida, le avisa al teléfono con un
+/// `ScreencastStop` para que deje de pintarla, y emite la señal. Devuelve `true` si
+/// había una que cortar.
+pub async fn stop_second_screen(state: &Arc<Mutex<State>>) -> bool {
+    let connection = {
+        let guard = state.lock().await;
+        guard.channel.as_ref().and_then(|ch| ch.connection.clone())
+    };
+    let stopped = {
+        let mut guard = state.lock().await;
+        guard.second_screen.stop().await
+    };
+    let Some(stopped) = stopped else {
+        return false;
+    };
+    if let Err(err) = wayfire_ipc::destroy_headless_output(&stopped.output).await {
+        debug!(output = %stopped.output, %err, "no se pudo destruir la salida headless al cortar desde el escritorio");
+    }
+    // Avisarle al teléfono que se cortó desde el escritorio para que deje de
+    // pintar la pantalla extendida.
+    {
+        let guard = state.lock().await;
+        if let Some(ch) = guard.channel.as_ref() {
+            ch.send_to(
+                &stopped.device_id,
+                Message::ScreencastStop {
+                    id: stopped.id.clone(),
+                },
+            );
+        }
+    }
+    if let Some(connection) = connection {
+        let announced = { state.lock().await.second_screen.state() };
+        emit_second_screen_changed(&connection, announced).await;
+    }
+    true
+}
+
+/// Junta el helper de captura si murió por su cuenta (el compositor se fue, la
+/// captura falló) y, si cortó algo, destruye la salida headless y avisa por D-Bus.
+/// Es el respaldo del recolector periódico del servicio: la tarea que sirve el
+/// flujo normalmente nota el fin antes (su lectura de los marcos corta), pero si
+/// esa tarea no llegó a arrancar —el teléfono nunca se conectó— esto lo limpia.
+pub async fn reap_second_screen(state: &Arc<Mutex<State>>, connection: &zbus::Connection) {
+    let stopped = {
+        let mut guard = state.lock().await;
+        guard.second_screen.reap().await
+    };
+    finish_screencast_teardown(state, connection, stopped).await;
+}
+
+/// Emite la señal `second_screen_changed` con el estado actual de la segunda
+/// pantalla, para que el panel y la pantalla de ajustes repinten.
+async fn emit_second_screen_changed(connection: &zbus::Connection, state: SecondScreenState) {
+    let Ok(emitter) =
+        zbus::object_server::SignalEmitter::new(connection, vasak_connect_protocol::SERVICE_PATH)
+    else {
+        return;
+    };
+    let _ = crate::ConnectService::second_screen_changed(&emitter, state).await;
+}
+
 /// Emite la señal de que un par pareado envió un archivo, ya recibido y guardado.
 /// El escritorio o la galería deciden qué hacer con él; el daemon sólo avisa el
 /// nombre y la ruta final.
@@ -2749,6 +3441,7 @@ mod tests {
             commands,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             power_controls: Arc::new(Semaphore::new(MAX_CONCURRENT_POWER_CONTROLS)),
+            second_screens: Arc::new(Semaphore::new(MAX_CONCURRENT_SECOND_SCREENS)),
             last_pair_prompt: None,
             connection: None,
         }
@@ -2792,6 +3485,7 @@ mod tests {
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),
+            second_screen: Default::default(),
             registry: Default::default(),
             channel: Some(rt),
         }))
@@ -2962,6 +3656,7 @@ mod tests {
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),
+            second_screen: Default::default(),
             registry: Default::default(),
             channel: Some(rt),
         }));
@@ -3055,6 +3750,7 @@ mod tests {
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),
+            second_screen: Default::default(),
             registry: Default::default(),
             channel: Some(rt),
         }))
@@ -3597,5 +4293,182 @@ mod tests {
         assert!(res.is_err(), "el flush roto debe ser error: {res:?}");
         assert!(rx.try_recv().is_err(), "no se anuncia un 100% falso");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Segunda pantalla ─────────────────────────────────────────────────────
+
+    fn framed(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[tokio::test]
+    async fn los_marcos_del_helper_se_reenvian_enteros_y_en_orden() {
+        let mut input = framed(&[0xFF, 0xD8, 1, 2, 0xFF, 0xD9]);
+        input.extend(framed(&[0xFF, 0xD8, 9, 0xFF, 0xD9]));
+        let mut reader = &input[..];
+        let mut out: Vec<u8> = Vec::new();
+
+        forward_screencast_frames(&mut reader, &mut out)
+            .await
+            .expect("EOF en el borde de un marco es el fin normal");
+
+        assert_eq!(out, input, "prefijo y cuerpo pasan tal cual");
+    }
+
+    #[tokio::test]
+    async fn un_flujo_vacio_termina_sin_error() {
+        let mut reader: &[u8] = &[];
+        let mut out: Vec<u8> = Vec::new();
+        assert!(forward_screencast_frames(&mut reader, &mut out)
+            .await
+            .is_ok());
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn un_marco_de_largo_cero_o_sobre_el_tope_corta_el_flujo() {
+        for len in [0u32, MAX_SCREENCAST_FRAME as u32 + 1] {
+            let input = len.to_be_bytes();
+            let mut reader = &input[..];
+            let mut out: Vec<u8> = Vec::new();
+            let err = forward_screencast_frames(&mut reader, &mut out)
+                .await
+                .unwrap_err();
+            assert!(err.contains("marco de"), "{err}");
+            assert!(out.is_empty(), "no se reenvía nada de un marco inválido");
+        }
+    }
+
+    #[tokio::test]
+    async fn un_marco_cortado_a_la_mitad_es_error_y_no_se_reenvia() {
+        // Anuncia 10 bytes y trae 3.
+        let mut input = 10u32.to_be_bytes().to_vec();
+        input.extend_from_slice(&[1, 2, 3]);
+        let mut reader = &input[..];
+        let mut out: Vec<u8> = Vec::new();
+        let err = forward_screencast_frames(&mut reader, &mut out)
+            .await
+            .unwrap_err();
+        assert!(err.contains("en medio de un marco"), "{err}");
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn si_el_telefono_cierra_el_flujo_el_reenvio_termina_con_error() {
+        let input = framed(&[0xFF, 0xD8, 0xFF, 0xD9]);
+        let mut reader = &input[..];
+        // El otro extremo ya se cerró: la escritura falla.
+        let (mut writer, peer) = tokio::io::duplex(8);
+        drop(peer);
+        let err = forward_screencast_frames(&mut reader, &mut writer)
+            .await
+            .unwrap_err();
+        assert!(err.contains("se desconectó"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn solo_hay_un_arranque_de_segunda_pantalla_a_la_vez() {
+        let state = state_with_pairing(PairingState::Idle, 1);
+
+        let first = second_screen_permit(&state).await;
+        assert!(first.is_some());
+        assert!(
+            second_screen_permit(&state).await.is_none(),
+            "el segundo pedido se descarta, no se encola"
+        );
+
+        drop(first);
+        assert!(
+            second_screen_permit(&state).await.is_some(),
+            "al terminar el primero se libera el lugar"
+        );
+    }
+
+    #[tokio::test]
+    async fn sin_canal_no_hay_permiso_de_segunda_pantalla() {
+        let state = state_with_pairing(PairingState::Idle, 1);
+        state.lock().await.channel = None;
+        assert!(second_screen_permit(&state).await.is_none());
+    }
+
+    #[test]
+    fn la_geometria_de_segunda_pantalla_acepta_los_bordes_validos() {
+        for (w, h, r, d) in [
+            (1, 1, 1_000, 1),
+            // Los lados en su tope con el área justo en su tope (8192×4608 = 16384×2304).
+            (8_192, 4_608, 360_000, 1),
+            (16_384, 2_304, 1_000, 1),
+            (2_304, 16_384, 1_000, 1),
+            (16_384, 1, 1_000, 1),
+            (2400, 1080, 60_000, 420),
+        ] {
+            assert!(
+                validate_screencast_geometry(w, h, r, d).is_ok(),
+                "debía aceptar {w}x{h} @ {r} mHz, densidad {d}"
+            );
+        }
+    }
+
+    #[test]
+    fn la_geometria_de_segunda_pantalla_rechaza_lo_que_esta_fuera_de_rango() {
+        for (w, h, r, d) in [
+            (0, 1080, 60_000, 420),
+            (2400, 0, 60_000, 420),
+            (16_385, 1080, 60_000, 420),
+            (2400, 16_385, 60_000, 420),
+            (2400, 1080, 999, 420),
+            (2400, 1080, 0, 420),
+            (2400, 1080, 360_001, 420),
+            (2400, 1080, 60_000, 0),
+            (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert!(
+                validate_screencast_geometry(w, h, r, d).is_err(),
+                "debía rechazar {w}x{h} @ {r} mHz, densidad {d}"
+            );
+        }
+    }
+
+    #[test]
+    fn el_area_de_segunda_pantalla_se_rechaza_aunque_cada_lado_este_en_rango() {
+        // Cada lado pasa (1..=16384), pero el producto supera 8192×4608.
+        for (w, h) in [
+            (16_384, 16_385),
+            (16_384, 16_384),
+            (8_193, 4_609),
+            (16_384, 2_305),
+            (2_305, 16_384),
+        ] {
+            let side_ok = |s: u32| (1..=16_384).contains(&s);
+            if side_ok(w) && side_ok(h) {
+                let err = validate_screencast_geometry(w, h, 60_000, 420).unwrap_err();
+                assert!(err.contains("área"), "{w}x{h}: {err}");
+            }
+        }
+        // El borde exacto del área pasa y un píxel más no.
+        assert!(validate_screencast_geometry(8_192, 4_608, 60_000, 420).is_ok());
+        assert!(validate_screencast_geometry(8_192, 4_609, 60_000, 420).is_err());
+    }
+
+    #[test]
+    fn los_bordes_de_lado_refresco_y_densidad_de_segunda_pantalla() {
+        let ok = |w, h, r, d| validate_screencast_geometry(w, h, r, d).is_ok();
+        // Lado: 1 y 16384 pasan; 0 y 16385 no.
+        assert!(ok(1, 1, 60_000, 1));
+        assert!(ok(16_384, 1, 60_000, 1));
+        assert!(!ok(0, 1, 60_000, 1));
+        assert!(!ok(16_385, 1, 60_000, 1));
+        assert!(!ok(1, 0, 60_000, 1));
+        assert!(!ok(1, 16_385, 60_000, 1));
+        // Refresco: 1000 y 360000 pasan; 999 y 360001 no.
+        assert!(ok(100, 100, 1_000, 1));
+        assert!(ok(100, 100, 360_000, 1));
+        assert!(!ok(100, 100, 999, 1));
+        assert!(!ok(100, 100, 360_001, 1));
+        // Densidad: 0 no; 1 sí.
+        assert!(!ok(100, 100, 60_000, 0));
+        assert!(ok(100, 100, 60_000, 1));
     }
 }
