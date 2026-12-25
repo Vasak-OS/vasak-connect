@@ -17,7 +17,7 @@ pub mod transport;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,23 @@ static NEXT_SCREENCAST_ID: AtomicU64 = AtomicU64::new(0);
 /// captura la época al arrancar y [`commit_input_authorization`] se niega a asentar
 /// `Some(true)` si la época se movió mientras tanto —lo trata como no disponible—.
 static MASTER_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Si la escucha de revocación del maestro `input` está **viva** (suscripta y
+/// reconciliada). Es una compuerta de salud **fail-closed**: la reconciliación al
+/// re-suscribir ([`watch_master_input_once`]) cierra la revocación perdida en el borde,
+/// pero NO la ventana **durante** una caída del watch —si `vasak-permissions` está caído,
+/// [`spawn_master_input_watch`] reintenta cada [`MASTER_WATCH_REINTENTO`] sin fin y, sin
+/// esta compuerta, una sesión `input_granted=Some(true)` seguiría inyectando aunque el
+/// maestro se haya revocado (ventana no acotada, CWE-863, el invariante que el gate
+/// declaró matar)—.
+///
+/// Arranca en `false` (ciego): al boot no hay ningún `Some(true)` en memoria, el primer
+/// reconcile es no-op y la pone en `true` sub-segundo si el servicio está arriba. Sólo se
+/// pone en `true` tras suscribir **y** reconciliar, y vuelve a `false` si el stream se
+/// cierra. `admit_input_event` no inyecta y `commit_input_authorization` no asienta
+/// `Some(true)` mientras está en `false`. Es un overlay transitorio: no muta
+/// `input_granted`, así que al recuperar la salud el reconcile es autoritativo.
+static MASTER_WATCH_HEALTHY: AtomicBool = AtomicBool::new(false);
 
 /// Cada cuánto se manda un `Ping` para mantener viva la sesión y notar un corte
 /// que el socket todavía no reportó.
@@ -1416,7 +1433,14 @@ where
                 // un diálogo abierto) y este evento se descarta —el puntero espera a
                 // que se conceda—. El re-chequeo del pareo va DESPUÉS del permiso.
                 InputGate::Undecided => {
-                    if mark_input_authorizing(state, device_id, session_id).await {
+                    // Con la escucha de revocación caída no se abre un diálogo nuevo: aunque
+                    // el maestro concediera, `commit_input_authorization` no asentaría el
+                    // grant (fail-closed, ver [`MASTER_WATCH_HEALTHY`]). Se espera a recuperar
+                    // la salud; `mark_input_authorizing` no se llama, así no deja una consulta
+                    // en vuelo trabada. El `&&` corta antes del efecto de `mark_...`.
+                    if MASTER_WATCH_HEALTHY.load(Ordering::SeqCst)
+                        && mark_input_authorizing(state, device_id, session_id).await
+                    {
                         tokio::spawn(authorize_and_enable_input(
                             pure::sanitize_peer_name(&peer.name),
                             device_id.to_string(),
@@ -1823,6 +1847,16 @@ async fn admit_input_event(
     if !matches!(gate, InputGate::Granted) {
         return InputAdmission::Done;
     }
+    // Compuerta de salud fail-closed: si la escucha de revocación del maestro no está
+    // viva (servicio de permisos caído o suscripción caída), no se puede saber si el
+    // maestro sigue concediendo, así que no se inyecta (ver [`MASTER_WATCH_HEALTHY`]). No
+    // muta `input_granted` —es un overlay transitorio: al recuperar la salud el reconcile
+    // es autoritativo—. Un `load` atómico, sin deadlock aunque se lea bajo el candado de
+    // `State`. Un press ciego no se registra en `held_buttons` (correcto): un botón
+    // sostenido se suelta al recuperar si resultó revocado.
+    if !MASTER_WATCH_HEALTHY.load(Ordering::SeqCst) {
+        return InputAdmission::Done;
+    }
     let Some(ch) = guard.channel.as_mut() else {
         return InputAdmission::Done;
     };
@@ -2182,8 +2216,14 @@ async fn commit_input_authorization(
     // como no disponible: cache `None` (el próximo evento re-consulta) y el par no se
     // toca. Ver [`MASTER_INPUT_EPOCH`]. El barrido de `apply_...` cubre el orden inverso
     // (si esta escritura llega antes del bump, el barrido la pisa después).
+    //
+    // Fail-closed: lo mismo si la escucha de revocación no está viva (`!MASTER_WATCH_HEALTHY`):
+    // con el watch caído no se puede saber si el maestro sigue concediendo, así que no se
+    // asienta un grant nuevo. Reusa el camino «no disponible»; al recuperar la salud, el
+    // próximo evento vuelve a consultar.
     if matches!(auth.cache, Some(true))
-        && MASTER_INPUT_EPOCH.load(Ordering::SeqCst) != authorize_epoch
+        && (MASTER_INPUT_EPOCH.load(Ordering::SeqCst) != authorize_epoch
+            || !MASTER_WATCH_HEALTHY.load(Ordering::SeqCst))
     {
         auth = InputAuthorization {
             cache: None,
@@ -2356,6 +2396,11 @@ fn spawn_master_input_watch(state: Arc<Mutex<State>>) {
 /// [`apply_master_input_revocation`]. Reaccionar a señales de otros uids es inocuo: el
 /// re-check es auto-ámbito (nuestro pid/exe), así que a lo sumo reconsulta de más.
 async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String> {
+    // Ciego hasta probar lo contrario: mientras no haya una suscripción viva Y
+    // reconciliada, la compuerta fail-closed ([`MASTER_WATCH_HEALTHY`]) no deja inyectar.
+    // El orden de abajo es la clave de «sin ventana nueva»: cualquier `?` que corte antes
+    // de `store(true)` deja la salud en `false`.
+    MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
     let proxy = crate::permiso::connect_permissions_events().await?;
     let mut stream = proxy
         .receive_permission_changed()
@@ -2369,6 +2414,9 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
     // llega por el stream); si fuera antes de suscribir, quedaría una ventana entre
     // reconciliar y suscribir por donde una revocación podría colarse sin verse.
     apply_master_input_revocation(state).await;
+    // Sana SÓLO tras suscribir Y reconciliar: recién ahora el stream cubre toda revocación
+    // futura y lo perdido ya se reconcilió, así que admitir entrada vuelve a ser seguro.
+    MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
     while let Some(signal) = stream.next().await {
         let Ok(args) = signal.args() else {
             continue;
@@ -2377,6 +2425,9 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
             apply_master_input_revocation(state).await;
         }
     }
+    // El stream se cerró: sin suscripción viva se vuelve a ciego, y el reintento de
+    // `spawn_master_input_watch` reconciliará y re-sanará al reconectar.
+    MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
     Ok(())
 }
 
@@ -6007,6 +6058,13 @@ mod tests {
     async fn state_con_dos_pares(
         cache: Option<bool>,
     ) -> (Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>) {
+        // Arrange compartido del gate de entrada: la compuerta de salud fail-closed
+        // ([`MASTER_WATCH_HEALTHY`]) arranca ciega y sólo la sana el watch, que no corre en
+        // estas pruebas. Se la pone sana acá, en el arrange común, para que la admisión y
+        // la autorización se prueben como con el servicio arriba, sin tocar cada prueba una
+        // por una. La única prueba que la vuelve a bajar (`watch_master_input_once`, que
+        // toma `ENV_LOCK`) está serializada contra las que dependen de que esté sana.
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
         let state = state_with_identity(real_identity());
         let (injector, release) = crate::input_inject::InputInjector::for_test(1);
         {
@@ -7485,6 +7543,10 @@ mod tests {
 
     #[tokio::test]
     async fn la_admision_registra_el_boton_y_manda_el_evento_si_el_gate_concede() {
+        // Serializa con la prueba del watch, que es la única que baja la compuerta de
+        // salud (`MASTER_WATCH_HEALTHY`); así su `store(false)` no se cuela entre el
+        // arrange (que la deja sana) y la admisión de esta prueba.
+        let _env = ENV_LOCK.lock().await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
 
         let res = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
