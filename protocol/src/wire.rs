@@ -15,6 +15,8 @@
 //! a partir de ahí todo va por un TLS mutuo. La seguridad la da el *pinning* del
 //! certificado; lo de este archivo es sólo la forma de los mensajes.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 /// Versión del protocolo de red. Se anuncia en el descubrimiento y se manda en
@@ -104,6 +106,65 @@ impl DeviceKind {
     }
 }
 
+/// Una función del canal que una punta declara soportar en su [`PeerInfo`].
+///
+/// Las capacidades **negocian funciones por acuerdo de las dos puntas**, no por
+/// número de versión: una función está disponible sólo si las dos la anuncian. Así
+/// una punta que no la conoce —típicamente una más vieja— conserva el resto del
+/// canal en vez de perderlo entero; la función que no comparten queda *no
+/// disponible* (ver la decisión 2). Es el mecanismo que deja relajar el piso de
+/// versión del `Hello` ([`crate::pure::verify_hello`]) sin ofrecerle a un par algo
+/// que no entiende: la versión abre el canal, la capacidad decide qué se ofrece.
+///
+/// Hoy hay una sola: [`Capability::Input`], el control de entrada del KVM. El
+/// conjunto es **extensible y compatible hacia adelante** —una capacidad que esta
+/// versión no conozca se ignora al deserializar (ver [`PeerInfo::capabilities`]) en
+/// vez de hacer fallar el `Hello`—, igual que un [`DeviceKind`] desconocido no
+/// descarta el anuncio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Control de entrada: el par puede inyectar puntero, botones, scroll (y a
+    /// futuro teclado) en el escritorio ([`Message::Input`]). La capacidad decide
+    /// sólo la **disponibilidad** del KVM; inyectar de verdad sigue pasando por el
+    /// pareo y el permiso por capacidad `input` del daemon.
+    Input,
+}
+
+impl Capability {
+    /// La etiqueta con la que viaja por el cable, en `snake_case`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::Input => "input",
+        }
+    }
+
+    /// La capacidad que nombra una etiqueta, o `None` si esta versión no la
+    /// conoce. Una etiqueta desconocida no es un error: se ignora, para que una
+    /// punta más nueva pueda anunciar capacidades futuras sin romper el `Hello`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "input" => Some(Capability::Input),
+            _ => None,
+        }
+    }
+}
+
+/// Lee el arreglo de capacidades descartando las que esta versión no conoce, en vez
+/// de hacer fallar la deserialización del `Hello` entero. Es lo que hace el campo
+/// compatible hacia adelante: una punta más nueva puede anunciar capacidades
+/// futuras y esta versión se queda con las que entiende (ver [`Capability::parse`]).
+fn deserialize_capabilities<'de, D>(deserializer: D) -> Result<BTreeSet<Capability>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .iter()
+        .filter_map(|name| Capability::parse(name))
+        .collect())
+}
+
 /// Lo que cada punta dice de sí misma al abrir la conexión.
 ///
 /// La `fingerprint` es la del certificado TLS con el que está hablando. Se
@@ -121,6 +182,15 @@ pub struct PeerInfo {
     /// Huella SHA-256 del certificado, en hexadecimal con dos puntos, como la
     /// imprime OpenSSL.
     pub fingerprint: String,
+    /// Las funciones que esta punta declara soportar, para negociar por acuerdo en
+    /// vez de por versión (ver [`Capability`]). **Aditivo**: un `Hello` viejo sin el
+    /// campo deserializa con el conjunto vacío (`#[serde(default)]`), y una capacidad
+    /// que esta versión no conozca se descarta al leer en vez de hacer fallar todo el
+    /// `Hello`. No viaja en el TXT de mDNS (se negocia en el `Hello`, no en el
+    /// descubrimiento), así que un par resuelto por mDNS lo trae vacío hasta que
+    /// abre la sesión.
+    #[serde(default, deserialize_with = "deserialize_capabilities")]
+    pub capabilities: BTreeSet<Capability>,
 }
 
 /// Una acción de control de reproducción que el teléfono manda al escritorio.
@@ -428,6 +498,7 @@ mod tests {
             kind: DeviceKind::Phone,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: "AA:BB:CC".into(),
+            capabilities: BTreeSet::from([Capability::Input]),
         }
     }
 
