@@ -33,8 +33,8 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::FramedRead;
 use tracing::{debug, info, warn};
 use vasak_connect_protocol::wire::{
-    BatteryStatus, DeviceKind, FileOffer, InputEvent, MediaAction, Message, PeerInfo,
-    PointerButton, PowerAction, ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
+    BatteryStatus, DeviceKind, FileOffer, InputEvent, MediaAction, Message, PeerInfo, PowerAction,
+    ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
 };
 use vasak_connect_protocol::SecondScreenState;
 
@@ -1382,34 +1382,31 @@ where
                 // Si no se pudo crear el inyector (sin compositor / filtro de
                 // globales), el evento se descarta sin romper (decisión 2).
                 InputGate::Granted => {
-                    // Rastro por sesión de los botones que esta sesión deja apretados,
-                    // para soltarlos al cerrarla, reemplazarla o resetearle el grant
-                    // —desacoplado del cache de autorización (806/3189/desapareo)—. Se
-                    // anota la **intención** del evento concedido, haya entrado al
-                    // inyector o se haya descartado por cola llena: soltar de más es
-                    // inocuo, no soltar deja un botón trabado.
-                    if let InputEvent::PointerButton { button, pressed } = &event {
-                        track_session_button(state, device_id, session_id, *button, *pressed).await;
-                    }
-                    match input_sink(state).await {
-                        // Entró, o se descartó por cola llena: en un flujo de puntero
-                        // perder un delta es inocuo y el inyector sigue vivo. Sólo si
-                        // el hilo del inyector murió (se cayó el compositor y soltó el
-                        // `Receiver`) se olvida ese inyector —sólo si sigue siendo el
-                        // de esta generación— y se intenta recrearlo con guarda, para
-                        // que una sesión ya concedida se recupere sin esperar a
-                        // reconectar el teléfono.
-                        Some((sink, generation)) => {
-                            if !sink.send_event(event).injector_survives() {
-                                forget_dead_injector(state, generation).await;
-                                spawn_injector_recreate(state).await;
-                            }
+                    // La lectura de arriba sólo enruta: la **admisión** (re-chequeo de
+                    // propiedad y gate, registro del botón y envío al inyector) va bajo
+                    // UN único candado, sin soltarlo entre la decisión y el envío, para
+                    // que una revocación o el corte del maestro no se cuelen en el medio
+                    // y dejen un press tardío encolado (1277), ni un press de una sesión
+                    // ya reemplazada se inyecte sin quedar registrado (Hallazgo B).
+                    match admit_input_event(state, device_id, session_id, event).await {
+                        // Entró al inyector vivo, o se descartó (sin inyector no, eso es
+                        // abajo; acá es: cola llena —inocuo—, o el gate dejó de conceder
+                        // entre la lectura y el candado, o la sesión se reemplazó).
+                        InputAdmission::Done => {}
+                        // El hilo del inyector murió (se cayó el compositor y soltó el
+                        // `Receiver`): se olvida —sólo si sigue siendo el de esta
+                        // generación— y se recrea con guarda, ya **fuera** del candado
+                        // (esas rutinas lo re-toman), para que una sesión ya concedida
+                        // se recupere sin esperar a reconectar el teléfono.
+                        InputAdmission::InjectorDied(generation) => {
+                            forget_dead_injector(state, generation).await;
+                            spawn_injector_recreate(state).await;
                         }
-                        // Concedido pero sin inyector vivo (la creación falló
-                        // temprano o el inyector murió): se intenta recrearlo con
-                        // guarda y backoff —una sola tarea en vuelo, no una por
-                        // evento— y este evento se descarta.
-                        None => spawn_injector_recreate(state).await,
+                        // Concedido pero sin inyector vivo (la creación falló temprano o
+                        // el inyector murió): se intenta recrearlo con guarda y backoff
+                        // —una sola tarea en vuelo, no una por evento— y este evento se
+                        // descarta.
+                        InputAdmission::NoInjector => spawn_injector_recreate(state).await,
                     }
                 }
                 // Denegado o no consultable en esta sesión: se descarta en silencio.
@@ -1720,10 +1717,10 @@ async fn input_gate(state: &Arc<Mutex<State>>, device_id: &str) -> InputGate {
 }
 
 /// El extremo por donde empujarle eventos al inyector de entrada, si existe, con
-/// su **generación**. Clona el extremo bajo el candado y lo devuelve para mandar ya
-/// fuera de él (el envío —no bloqueante— no retiene el estado); la generación
-/// acompaña para que, si el envío falla, se olvide **ese** inyector y no uno nuevo
-/// que otra tarea ya haya recreado.
+/// su **generación**. Hoy la admisión envía **bajo el candado** ([`admit_input_event`])
+/// para serializarse con los cortes, así que esto quedó sólo como auxiliar de pruebas:
+/// comprobar que sin inyector no hay a dónde mandar.
+#[cfg(test)]
 async fn input_sink(state: &Arc<Mutex<State>>) -> Option<(crate::input_inject::InjectorSink, u64)> {
     let guard = state.lock().await;
     let injector = guard.channel.as_ref()?.input_injector.as_ref()?;
@@ -1765,30 +1762,90 @@ async fn mark_input_authorizing(
     true
 }
 
-/// Anota en el registro por sesión el cambio de un botón del puntero, para decidir
-/// después si al cerrar, reemplazar o resetearle el grant hay que pedir una suelta.
-/// Sólo escribe si la sesión que hoy ocupa el `device_id` es la que ruteó el evento
-/// ([`owns_session_slot`]): un evento de una sesión ya reemplazada no debe contar
-/// contra la nueva.
-async fn track_session_button(
+/// Lo que queda pendiente tras intentar admitir un evento de entrada bajo el candado:
+/// la recreación del inyector, que toma el candado y por eso corre **después** de
+/// soltarlo.
+enum InputAdmission {
+    /// Nada que hacer: se admitió y entró al inyector vivo, o se descartó (sin
+    /// sesión, sesión reemplazada, el gate dejó de conceder, o cola llena —inocuo—).
+    Done,
+    /// Entró, pero el inyector estaba muerto: olvidarlo (si es su generación) y
+    /// recrearlo, ya fuera del candado. Lleva la generación que falló.
+    InjectorDied(u64),
+    /// Concedido pero sin inyector vivo: recrearlo con guarda, ya fuera del candado.
+    NoInjector,
+}
+
+/// Admite (o descarta) un evento de entrada **atómicamente**, bajo un único candado
+/// de `State` que no se suelta entre la decisión y el envío.
+///
+/// Re-verifica, en orden y sin soltar el candado: que la sesión siga existiendo, que
+/// **esta** sesión siga siendo la dueña de la ranura ([`owns_session_slot`]) y que el
+/// gate siga concediendo ([`decide_input_gate`], releyendo el acceso por par del
+/// registro). Recién entonces anota el botón en el registro por sesión y empuja el
+/// evento al inyector, todo con el candado tomado. Esto serializa la admisión contra
+/// los dos cortes que **también** sostienen este candado al mover la época de suelta
+/// —la revocación por par/maestro y el kill-switch del #4—: un corte queda antes o
+/// después de la admisión, nunca entre el re-chequeo y el envío, así un press tardío
+/// no se cuela después de una suelta (1277). La propiedad se re-chequea acá —no sólo
+/// al registrar el botón—, de modo que un press de una sesión ya reemplazada no se
+/// inyecta ni queda sin registrar en ningún `held_buttons` (Hallazgo B).
+///
+/// El envío ([`crate::input_inject::InjectorSink::send_event`]) es un `try_send` **no
+/// bloqueante**: sostener el `Mutex` async mientras se envía es seguro, no puede
+/// deadlockear.
+async fn admit_input_event(
     state: &Arc<Mutex<State>>,
     device_id: &str,
     session_id: u64,
-    button: PointerButton,
-    pressed: bool,
-) {
+    event: InputEvent,
+) -> InputAdmission {
     let mut guard = state.lock().await;
-    if let Some(session) = guard
-        .channel
-        .as_mut()
-        .and_then(|ch| ch.sessions.get_mut(device_id))
-    {
+    // Propiedad + gate, re-leídos bajo ESTE candado. El bloque acota los préstamos
+    // compartidos (canal + registro) para poder re-tomar `&mut` abajo sin soltar el
+    // candado.
+    let gate = {
+        let Some(ch) = guard.channel.as_ref() else {
+            return InputAdmission::Done;
+        };
+        let Some(session) = ch.sessions.get(device_id) else {
+            return InputAdmission::Done;
+        };
         if !owns_session_slot(Some(session.session_id), session_id) {
-            return;
+            return InputAdmission::Done;
         }
-        session
-            .held_buttons
-            .apply(crate::input_inject::linux_button_code(button), pressed);
+        decide_input_gate(
+            session.paired,
+            session.input_granted,
+            guard.registry.peer_input_access(device_id),
+        )
+    };
+    if !matches!(gate, InputGate::Granted) {
+        return InputAdmission::Done;
+    }
+    let Some(ch) = guard.channel.as_mut() else {
+        return InputAdmission::Done;
+    };
+    // Registro por sesión del botón, bajo el mismo candado que el envío: desacoplado
+    // del cache de autorización (806/3189/desapareo). Se anota la intención del evento
+    // concedido, entre o no al inyector: soltar de más es inocuo, no soltar traba.
+    if let InputEvent::PointerButton { button, pressed } = &event {
+        if let Some(session) = ch.sessions.get_mut(device_id) {
+            session
+                .held_buttons
+                .apply(crate::input_inject::linux_button_code(*button), *pressed);
+        }
+    }
+    match ch.input_injector.as_ref() {
+        Some(injector) => {
+            let generation = injector.generation();
+            if injector.sink().send_event(event).injector_survives() {
+                InputAdmission::Done
+            } else {
+                InputAdmission::InjectorDied(generation)
+            }
+        }
+        None => InputAdmission::NoInjector,
     }
 }
 
@@ -3448,6 +3505,10 @@ pub async fn revoke_input(state: &Arc<Mutex<State>>, device_id: &str) -> Result<
         if let Some(ch) = guard.channel.as_mut() {
             if let Some(session) = ch.sessions.get_mut(device_id) {
                 session.input_granted = Some(false);
+                // Los botones ya se sueltan abajo: limpiar el registro por sesión por
+                // consistencia con `enable_input`/el desapareo, para que un cierre
+                // posterior no vuelva a pedir una suelta ya hecha.
+                session.held_buttons.clear();
             }
             if let Some(injector) = ch.input_injector.as_ref() {
                 injector.sink().request_release_all();

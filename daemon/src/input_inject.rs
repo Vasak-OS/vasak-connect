@@ -420,11 +420,20 @@ impl InputInjector {
     }
 }
 
-/// Espera, como mucho, a que el socket de la conexión acepte escritura antes de
-/// reintentar un `flush` que dio `WouldBlock`, para no quemar CPU en un bucle de
-/// reintento. Un timeout o una interrupción vuelven al reintento, que re-evalúa el
-/// `flush`; el tope evita colgar el hilo si el fd nunca se vuelve escribible.
+/// Cuánto espera cada `poll` a que el socket acepte escritura antes de reintentar un
+/// `flush` que dio `WouldBlock`, para no quemar CPU en el bucle de reintento. Es el
+/// tope de **una** espera, no del reintento entero: ese lo acota
+/// [`FLUSH_TOTAL_DEADLINE`]. Un timeout o una interrupción del `poll` vuelven al
+/// reintento, que re-evalúa el `flush`.
 const FLUSH_WRITABLE_TIMEOUT_MS: libc::c_int = 100;
+
+/// Tope **total** del reintento de `flush` ante `WouldBlock`. Un compositor colgado
+/// puede no volver a aceptar escritura nunca; sin este tope el hilo giraría para
+/// siempre reintentando y nunca volvería a `rx.recv()`, con lo que un `ReleaseAll` o
+/// una revocación encolados jamás se procesarían (regresión de liveness que
+/// introdujo el reintento). Pasado el tope, el `flush` devuelve el `WouldBlock` como
+/// terminal: el hilo termina y el canal recrea el inyector.
+const FLUSH_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Espera (acotada) a que el fd acepte escritura. El hilo es síncrono y propio, así
 /// que puede bloquear sin tocar el runtime de Tokio.
@@ -445,12 +454,18 @@ fn wait_writable(fd: BorrowedFd<'_>) {
 /// contrapresión (su buffer de recepción se llena): `wayland-backend` documenta ese
 /// `WouldBlock` como **reintentable**, no como conexión caída. En vez de terminar la
 /// inyección y descartar lo pendiente, se espera a que el socket acepte escritura y
-/// se reintenta. Cualquier **otro** error sí es terminal y se devuelve.
+/// se reintenta, **hasta** [`FLUSH_TOTAL_DEADLINE`]: pasado ese tope se devuelve el
+/// `WouldBlock` como terminal, para que el hilo salga y vuelva a procesar la cola en
+/// vez de girar para siempre. Cualquier **otro** error sí es terminal y se devuelve.
 fn flush_retrying(connection: &Connection) -> Result<(), WaylandError> {
+    let deadline = Instant::now() + FLUSH_TOTAL_DEADLINE;
     loop {
         match connection.flush() {
             Ok(()) => return Ok(()),
             Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(WaylandError::Io(e));
+                }
                 wait_writable(connection.as_fd());
             }
             Err(other) => return Err(other),
@@ -459,21 +474,24 @@ fn flush_retrying(connection: &Connection) -> Result<(), WaylandError> {
 }
 
 /// Suelta los botones marcados en una máscara de **sueltas forzadas** (las que una
-/// cola llena descartó, ver [`InjectorSink::force_release`]), sólo si siguen
-/// apretados. Devuelve si soltó alguno, para flushear nada más cuando hubo cambio.
+/// cola llena descartó, ver [`InjectorSink::force_release`]), **sólo** los que siguen
+/// apretados. Devuelve la máscara de los que realmente soltó, para que el que llama
+/// limpie de la bandera **sólo** esos: un botón cuyo press todavía no aterrizó
+/// conserva su bit y se suelta en la iteración en que el press llega.
 fn release_forced(
     pointer: &ZwlrVirtualPointerV1,
     pressed: &mut PressedButtons,
     mask: u8,
     time: u32,
-) -> bool {
-    let mut released = false;
+) -> u8 {
+    let mut honored = 0u8;
     for button in [
         PointerButton::Left,
         PointerButton::Right,
         PointerButton::Middle,
     ] {
-        if mask & button_bit(button) == 0 {
+        let bit = button_bit(button);
+        if mask & bit == 0 {
             continue;
         }
         let code = linux_button_code(button);
@@ -481,10 +499,10 @@ fn release_forced(
             pointer.button(time, code, wl_pointer::ButtonState::Released);
             pointer.frame();
             pressed.apply(code, false);
-            released = true;
+            honored |= bit;
         }
     }
-    released
+    honored
 }
 
 /// Suelta todos los botones que siguen apretados y vacía el registro, para no
@@ -553,12 +571,20 @@ fn run_injector(
 
         // Sueltas que la cola llena descartó: la máscara durable marca qué botones
         // soltar ahora, aunque su `pressed: false` nunca haya entrado en la cola. Sin
-        // esto, un botón apretado quedaría trabado en el compositor.
-        let forced = force_release.swap(0, Ordering::SeqCst);
-        if forced != 0 && release_forced(&pointer, &mut pressed_buttons, forced, time) {
-            if let Err(err) = flush_retrying(&connection) {
-                debug!(error = %err, "se cayó la conexión con el compositor al soltar forzado: termina la inyección");
-                break;
+        // esto, un botón apretado quedaría trabado en el compositor. **No** se limpia
+        // con `swap(0)`: se limpian sólo los bits que de verdad se soltaron, así el
+        // bit de un botón cuyo press todavía no aterrizó persiste hasta la iteración
+        // en que el press llega y recién ahí se suelta (si se limpiara todo, esa
+        // suelta se perdería).
+        let pending = force_release.load(Ordering::SeqCst);
+        if pending != 0 {
+            let honored = release_forced(&pointer, &mut pressed_buttons, pending, time);
+            if honored != 0 {
+                force_release.fetch_and(!honored, Ordering::SeqCst);
+                if let Err(err) = flush_retrying(&connection) {
+                    debug!(error = %err, "se cayó la conexión con el compositor al soltar forzado: termina la inyección");
+                    break;
+                }
             }
         }
 
