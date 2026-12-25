@@ -42,6 +42,13 @@ pub const CAMERA: &str = "camera";
 /// o revoca «el teléfono puede suspender o bloquear el equipo» por su cuenta.
 pub const POWER: &str = "power";
 
+/// La segunda pantalla, tal como la nombra el servicio de permisos. Es un recurso
+/// aparte: la persona concede o revoca «el teléfono puede recibir una pantalla
+/// extendida del equipo» por su cuenta. El recurso lo agrega `vasak-permissions`
+/// con este mismo id de string; si no está, la consulta falla cerrado y la segunda
+/// pantalla no arranca.
+pub const SECOND_SCREEN: &str = "second-screen";
+
 /// Cuánto se espera una respuesta.
 ///
 /// Generoso a propósito: si es la primera vez, del otro lado hay una persona
@@ -109,6 +116,7 @@ mod tests {
     fn los_recursos_son_los_que_el_servicio_nombra() {
         assert_eq!(CAMERA, "camera");
         assert_eq!(POWER, "power");
+        assert_eq!(SECOND_SCREEN, "second-screen");
     }
 
     /// La espera tiene techo, y no es corto.

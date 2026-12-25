@@ -22,6 +22,8 @@ mod icons;
 mod notify;
 mod permiso;
 mod registry;
+mod screencast;
+mod wayfire_ipc;
 mod webcam;
 mod windows;
 
@@ -37,8 +39,10 @@ use zbus::object_server::SignalEmitter;
 use zbus::{connection, interface};
 
 use registry::Registry;
+use screencast::ScreencastBridge;
 use vasak_connect_protocol::{
-    App, Camera, Device, DeviceState, RunningApp, WebcamState, SERVICE_NAME, SERVICE_PATH,
+    App, Camera, Device, DeviceState, RunningApp, SecondScreenState, WebcamState, SERVICE_NAME,
+    SERVICE_PATH,
 };
 use webcam::WebcamBridge;
 use windows::WindowManager;
@@ -85,6 +89,9 @@ struct State {
     windows: WindowManager,
     /// At most one stream: a V4L2 device takes a single producer.
     webcam: WebcamBridge,
+    /// La segunda pantalla activa, si hay una. En este corte se transmite una sola
+    /// a la vez (ver [`ScreencastBridge`]).
+    second_screen: ScreencastBridge,
     registry: Registry,
     /// El estado del canal de red teléfono↔escritorio. `None` hasta que arranca
     /// (o si no pudo: sin identidad TLS, el resto del servicio sigue andando).
@@ -507,6 +514,56 @@ impl ConnectService {
         self.state.lock().await.webcam.state()
     }
 
+    /// Arranca una segunda pantalla hacia un teléfono pareado y conectado: crea la
+    /// salida headless en Wayfire, lanza el helper de captura y le ofrece el flujo
+    /// de video al teléfono por el canal pareado. El teléfono la pinta a pantalla
+    /// completa como pantalla extendida. Es la vía desde la PC (p. ej. un botón del
+    /// panel); el teléfono también la inicia por su cuenta con un `ScreencastRequest`,
+    /// y las dos convergen en la misma maquinaria.
+    ///
+    /// `device_id` es el del par (el de `list_peers`); `width`/`height` son el tamaño
+    /// de la pantalla extendida, `refresh_mhz` el refresco en milihercios (60000 = 60
+    /// Hz, cadencia del stream) y `density` la densidad del teléfono en DPI
+    /// (informativa por ahora).
+    ///
+    /// Tres puertas, para que no la dispare cualquier código del webview sin
+    /// intención: (1) el permiso por capacidad revocable (`second-screen`), que
+    /// **falla cerrado** —si el servicio de permisos no está, no contesta o deniega,
+    /// no arranca—; (2) exige un par **pareado** con sesión viva (si no, error sin
+    /// tocar Wayfire); (3) acota la geometría con el mismo `validate_screencast_geometry`
+    /// que la vía del teléfono. En este corte se transmite **una** a la vez.
+    async fn start_second_screen(
+        &self,
+        device_id: &str,
+        width: u32,
+        height: u32,
+        refresh_mhz: u32,
+        density: u32,
+    ) -> Result<(), FdoError> {
+        // El permiso se pregunta con el candado suelto: del otro lado puede haber
+        // una persona leyendo un diálogo. Falla cerrado, igual que la cámara.
+        permiso::puede(permiso::SECOND_SCREEN, device_id)
+            .await
+            .map_err(FdoError::AccessDenied)?;
+        channel::request_second_screen(&self.state, device_id, width, height, refresh_mhz, density)
+            .await
+            .map_err(FdoError::Failed)
+    }
+
+    /// Corta la segunda pantalla activa, si hay una. Devuelve `true` si había una
+    /// que cortar. Le avisa además al teléfono para que deje de pintarla.
+    async fn stop_second_screen(&self) -> bool {
+        channel::stop_second_screen(&self.state).await
+    }
+
+    /// Qué está haciendo la segunda pantalla: si hay un teléfono recibiendo una
+    /// salida del escritorio y, en ese caso, cuál y con qué geometría. Deja que el
+    /// panel y la pantalla de ajustes muestren «Pixel 8 como 2ª pantalla» sin
+    /// esperar a la próxima señal.
+    async fn second_screen_state(&self) -> SecondScreenState {
+        self.state.lock().await.second_screen.state()
+    }
+
     #[zbus(signal)]
     async fn device_added(emitter: &SignalEmitter<'_>, device: Device) -> zbus::Result<()>;
 
@@ -531,6 +588,18 @@ impl ConnectService {
     /// the bug this prevents.
     #[zbus(signal)]
     async fn webcam_changed(emitter: &SignalEmitter<'_>, state: WebcamState) -> zbus::Result<()>;
+
+    /// La segunda pantalla arrancó, se cortó, o terminó sola.
+    ///
+    /// Como con la cámara, el último caso es por lo que es una señal y no sólo un
+    /// valor de retorno: el teléfono se desconecta, se despara o el helper de
+    /// captura muere sin que nadie lo pida, y un panel que siga mostrando «2ª
+    /// pantalla activa» para siempre es justo el bug que esto evita.
+    #[zbus(signal)]
+    async fn second_screen_changed(
+        emitter: &SignalEmitter<'_>,
+        state: SecondScreenState,
+    ) -> zbus::Result<()>;
 
     /// Cambió el conjunto de pares del canal: alguno apareció, se conectó, se
     /// pareó o se fue. El panel y la pantalla de ajustes repintan la lista con
@@ -782,6 +851,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cameras: HashMap::new(),
         windows: WindowManager::default(),
         webcam: WebcamBridge::default(),
+        second_screen: ScreencastBridge::default(),
         registry: Registry::load(),
         channel: None,
     }));
@@ -878,6 +948,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     debug!("la cámara se cerró sola");
                     let _ = ConnectService::webcam_changed(&emitter, webcam).await;
                 }
+
+                // La segunda pantalla también puede terminar sola: el helper de
+                // captura muere o el compositor se va. Si el teléfono nunca llegó a
+                // conectarse al flujo, no hay tarea que lo note; esto lo junta,
+                // destruye la salida headless y emite `second_screen_changed`.
+                channel::reap_second_screen(&state, &connection).await;
 
                 // Only while something is in flight. With every device ready —
                 // or none connected — this costs nothing, which is the whole
