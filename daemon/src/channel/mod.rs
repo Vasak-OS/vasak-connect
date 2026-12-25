@@ -8158,6 +8158,57 @@ mod tests {
         assert!(!tiene_boton_apretado(&*state.lock().await, "par"));
     }
 
+    /// Manda un `Message::Input` por `handle_message` de la sesión «a» (concedida,
+    /// con inyector de prueba) desde un par que anuncia `capabilities`.
+    async fn mandar_entrada_desde_par_con(capabilities: BTreeSet<Capability>) -> (bool, bool) {
+        let _env = ENV_LOCK.lock().await;
+        let _compositor = SinCompositor::nuevo();
+        let (_server, connection) = test_connection().await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        let mut peer = peer_info();
+        peer.device_id = "a".into();
+        peer.capabilities = capabilities;
+        let mut writer: Vec<u8> = Vec::new();
+
+        let keep = handle_message(
+            Message::Input(boton_izquierdo(true)),
+            "a",
+            1,
+            &peer,
+            "yo",
+            "otro",
+            &mut writer,
+            &state,
+            &connection,
+        )
+        .await;
+
+        let inyectado = tiene_boton_apretado(&*state.lock().await, "a");
+        (keep, inyectado)
+    }
+
+    #[tokio::test]
+    async fn un_par_sin_la_capacidad_input_no_inyecta_y_el_canal_sigue_vivo() {
+        // Pareado y con el permiso concedido: sin la capacidad, el KVM no está
+        // disponible, así que el evento se descarta antes del gate de permiso.
+        let (keep, inyectado) = mandar_entrada_desde_par_con(BTreeSet::new()).await;
+
+        assert!(keep, "descartar el evento no corta el resto del canal");
+        assert!(!inyectado, "sin la capacidad Input no se inyecta");
+    }
+
+    #[tokio::test]
+    async fn un_par_con_la_capacidad_input_llega_al_gate_de_permiso_y_se_inyecta() {
+        let (keep, inyectado) =
+            mandar_entrada_desde_par_con(BTreeSet::from([Capability::Input])).await;
+
+        assert!(keep);
+        assert!(
+            inyectado,
+            "con la capacidad negociada el evento llega al gate y, concedido, se admite"
+        );
+    }
+
     impl BusDePermisos {
         /// Emite `PermissionChanged(uid, recurso)` desde el servicio de mentira.
         async fn emitir_cambio(&self, recurso: &str) {

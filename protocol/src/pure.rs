@@ -1365,6 +1365,84 @@ mod tests {
         assert!(HelloError::IncompatibleVersion(9).to_string().contains('9'));
     }
 
+    #[test]
+    fn el_piso_de_version_es_la_5_y_la_propia_es_la_6() {
+        // Fija los números para que bajar o subir el piso sea una decisión explícita.
+        assert_eq!(MIN_COMPATIBLE_PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
+    }
+
+    #[test]
+    fn un_telefono_v5_sin_la_capacidad_input_conserva_el_canal() {
+        // Anterior al KVM: está por encima del piso y por debajo de la versión propia,
+        // y no anuncia ninguna capacidad. Su Hello se acepta (antes: igualdad exacta).
+        let mut p = peer("AA:BB");
+        p.protocol_version = 5;
+        p.capabilities = BTreeSet::new();
+        assert_eq!(verify_hello(&p, "aa:bb"), Ok(()));
+    }
+
+    #[test]
+    fn un_hello_de_una_version_mas_nueva_se_acepta() {
+        let mut p = peer("AA:BB");
+        p.protocol_version = PROTOCOL_VERSION + 1;
+        assert_eq!(verify_hello(&p, "AA:BB"), Ok(()));
+    }
+
+    #[test]
+    fn un_par_v4_por_debajo_del_piso_se_rechaza() {
+        let mut p = peer("AA:BB");
+        p.protocol_version = 4;
+        assert_eq!(
+            verify_hello(&p, "AA:BB"),
+            Err(HelloError::IncompatibleVersion(4))
+        );
+    }
+
+    #[test]
+    fn el_piso_relajado_no_afloja_la_ligadura_de_huella() {
+        // Aun con una versión aceptada (piso, propia, más nueva), una huella que no
+        // es la del TLS se rechaza: la segunda mitad de verify_hello sigue en pie.
+        for version in [5, PROTOCOL_VERSION, PROTOCOL_VERSION + 1] {
+            let mut p = peer("AA:BB");
+            p.protocol_version = version;
+            assert_eq!(
+                verify_hello(&p, "CC:DD"),
+                Err(HelloError::FingerprintMismatch),
+                "v{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn la_capacidad_se_negocia_solo_si_las_dos_puntas_la_anuncian() {
+        let con = BTreeSet::from([Capability::Input]);
+        let sin = BTreeSet::new();
+        assert!(capability_negotiated(&con, &con, Capability::Input));
+        assert!(!capability_negotiated(&con, &sin, Capability::Input));
+        assert!(!capability_negotiated(&sin, &con, Capability::Input));
+        assert!(!capability_negotiated(&sin, &sin, Capability::Input));
+    }
+
+    fn hello_json(capabilities: &str) -> String {
+        format!(
+            r#"{{"device_id":"abc","name":"Pixel","kind":"phone","protocol_version":6,"fingerprint":"AA:BB"{capabilities}}}"#
+        )
+    }
+
+    #[test]
+    fn un_hello_con_capacidades_desconocidas_las_descarta_y_conserva_las_conocidas() {
+        let json = hello_json(r#","capabilities":["input","foo"]"#);
+        let p: PeerInfo = serde_json::from_str(&json).expect("el Hello entero debe deserializar");
+        assert_eq!(p.capabilities, BTreeSet::from([Capability::Input]));
+    }
+
+    #[test]
+    fn un_hello_sin_el_campo_capacidades_deserializa_con_el_conjunto_vacio() {
+        let p: PeerInfo = serde_json::from_str(&hello_json("")).unwrap();
+        assert!(p.capabilities.is_empty());
+    }
+
     fn txt_map(peer: &PeerInfo) -> HashMap<String, String> {
         build_txt(peer).into_iter().collect()
     }
