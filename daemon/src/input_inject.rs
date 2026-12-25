@@ -516,6 +516,57 @@ fn release_pressed(pointer: &ZwlrVirtualPointerV1, pressed: &mut PressedButtons,
     pressed.clear();
 }
 
+/// Suelta explícita (llegó la orden [`InjectorCmd::ReleaseAll`] o quedó puesta la
+/// bandera durable, cuyo despertador se perdió por cola llena). Devuelve `true` si al
+/// soltar se cayó la conexión con el compositor y hay que terminar el hilo.
+fn handle_release_all(
+    flag_was_set: bool,
+    cmd_is_release: bool,
+    pointer: &ZwlrVirtualPointerV1,
+    pressed: &mut PressedButtons,
+    connection: &Connection,
+    time: u32,
+) -> bool {
+    if !should_release_all(flag_was_set, cmd_is_release) {
+        return false;
+    }
+    release_pressed(pointer, pressed, time);
+    if let Err(err) = flush_retrying(connection) {
+        debug!(error = %err, "se cayó la conexión con el compositor al soltar: termina la inyección");
+        return true;
+    }
+    false
+}
+
+/// Honra las sueltas que la cola llena descartó: la máscara durable marca qué botones
+/// soltar ahora, aunque su `pressed: false` nunca haya entrado en la cola. Sin esto, un
+/// botón apretado quedaría trabado en el compositor. **No** se limpia con `swap(0)`: se
+/// limpian sólo los bits que de verdad se soltaron, así el bit de un botón cuyo press
+/// todavía no aterrizó persiste hasta la iteración en que el press llega y recién ahí se
+/// suelta (si se limpiara todo, esa suelta se perdería). Devuelve `true` si al soltar se
+/// cayó la conexión con el compositor y hay que terminar el hilo.
+fn handle_forced_releases(
+    pointer: &ZwlrVirtualPointerV1,
+    pressed: &mut PressedButtons,
+    force_release: &AtomicU8,
+    connection: &Connection,
+    time: u32,
+) -> bool {
+    let pending = force_release.load(Ordering::SeqCst);
+    if pending == 0 {
+        return false;
+    }
+    let honored = release_forced(pointer, pressed, pending, time);
+    if honored != 0 {
+        force_release.fetch_and(!honored, Ordering::SeqCst);
+        if let Err(err) = flush_retrying(connection) {
+            debug!(error = %err, "se cayó la conexión con el compositor al soltar forzado: termina la inyección");
+            return true;
+        }
+    }
+    false
+}
+
 /// El bucle del hilo de inyección: recibe órdenes y las aplica sobre el puntero
 /// virtual hasta que se cierra el canal (se soltó el inyector) o el compositor se
 /// cae. Posee la conexión, la cola y el puntero para que vivan lo que vive el hilo.
@@ -561,31 +612,27 @@ fn run_injector(
         // todo ya, sin esperar a que muera el hilo.
         let flag_was_set = release_flag.swap(false, Ordering::SeqCst);
         let cmd_is_release = matches!(cmd, InjectorCmd::ReleaseAll);
-        if should_release_all(flag_was_set, cmd_is_release) {
-            release_pressed(&pointer, &mut pressed_buttons, time);
-            if let Err(err) = flush_retrying(&connection) {
-                debug!(error = %err, "se cayó la conexión con el compositor al soltar: termina la inyección");
-                break;
-            }
+        if handle_release_all(
+            flag_was_set,
+            cmd_is_release,
+            &pointer,
+            &mut pressed_buttons,
+            &connection,
+            time,
+        ) {
+            break;
         }
 
-        // Sueltas que la cola llena descartó: la máscara durable marca qué botones
-        // soltar ahora, aunque su `pressed: false` nunca haya entrado en la cola. Sin
-        // esto, un botón apretado quedaría trabado en el compositor. **No** se limpia
-        // con `swap(0)`: se limpian sólo los bits que de verdad se soltaron, así el
-        // bit de un botón cuyo press todavía no aterrizó persiste hasta la iteración
-        // en que el press llega y recién ahí se suelta (si se limpiara todo, esa
-        // suelta se perdería).
-        let pending = force_release.load(Ordering::SeqCst);
-        if pending != 0 {
-            let honored = release_forced(&pointer, &mut pressed_buttons, pending, time);
-            if honored != 0 {
-                force_release.fetch_and(!honored, Ordering::SeqCst);
-                if let Err(err) = flush_retrying(&connection) {
-                    debug!(error = %err, "se cayó la conexión con el compositor al soltar forzado: termina la inyección");
-                    break;
-                }
-            }
+        // Honra las sueltas que la cola llena descartó (máscara durable): ver
+        // `handle_forced_releases`.
+        if handle_forced_releases(
+            &pointer,
+            &mut pressed_buttons,
+            &force_release,
+            &connection,
+            time,
+        ) {
+            break;
         }
 
         let (event, epoch) = match cmd {
