@@ -7307,17 +7307,32 @@ mod tests {
         /// Lo que contesta el servicio de mentira; se puede cambiar en vivo
         /// ([`BusDePermisos::set_respuesta`]).
         respuesta: Arc<std::sync::atomic::AtomicBool>,
+        /// Mientras valga `true`, `CheckPermission` queda en vuelo sin contestar: abre una
+        /// ventana determinística en la reconciliación ([`BusDePermisos::pausar`]).
+        pausa: Arc<tokio::sync::watch::Sender<bool>>,
+        /// Cuántas veces entró `CheckPermission` (conteo de consultas en vuelo o hechas).
+        consultas: Arc<std::sync::atomic::AtomicUsize>,
+        /// Segundo dueño del nombre, tras un reemplazo directo
+        /// ([`BusDePermisos::reemplazar_dueno`]); se mantiene vivo hasta soltarse el bus.
+        reemplazo: Option<zbus::Connection>,
+        direccion: String,
         _dir: std::path::PathBuf,
         previo: Option<std::ffi::OsString>,
     }
 
     struct PermisosFalso {
         respuesta: Arc<std::sync::atomic::AtomicBool>,
+        pausa: Arc<tokio::sync::watch::Sender<bool>>,
+        consultas: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[zbus::interface(name = "ar.net.vasak.os.Permissions")]
     impl PermisosFalso {
-        fn check_permission(&self, _resource: &str, _detail: &str) -> bool {
+        async fn check_permission(&self, _resource: &str, _detail: &str) -> bool {
+            self.consultas.fetch_add(1, Ordering::SeqCst);
+            // Si está en pausa, no contesta hasta que se la levante (sin dormir a ciegas).
+            let mut pausa = self.pausa.subscribe();
+            let _ = pausa.wait_for(|pausada| !*pausada).await;
             self.respuesta.load(Ordering::SeqCst)
         }
 
@@ -7356,6 +7371,10 @@ mod tests {
                 child: None,
                 servicio: None,
                 respuesta: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pausa: Arc::new(tokio::sync::watch::channel(false).0),
+                consultas: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reemplazo: None,
+                direccion: String::new(),
                 _dir: dir,
                 previo,
             };
@@ -7385,14 +7404,21 @@ mod tests {
         let direccion = direccion.trim().to_string();
         assert!(direccion.starts_with("unix:"), "dirección: {direccion:?}");
         let respuesta = Arc::new(std::sync::atomic::AtomicBool::new(respuesta));
+        let pausa = Arc::new(tokio::sync::watch::channel(false).0);
+        let consultas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let servicio = zbus::connection::Builder::address(direccion.as_str())
             .unwrap()
             .name("ar.net.vasak.os.Permissions")
             .unwrap()
+            // Permite que otro proceso le tome el nombre con `ReplaceExisting` (reemplazo
+            // directo del dueño, sin que el actual lo suelte antes).
+            .allow_name_replacements(true)
             .serve_at(
                 "/ar/net/vasak/os/Permissions",
                 PermisosFalso {
                     respuesta: respuesta.clone(),
+                    pausa: pausa.clone(),
+                    consultas: consultas.clone(),
                 },
             )
             .unwrap()
@@ -7404,6 +7430,10 @@ mod tests {
             child: Some(child),
             servicio: Some(servicio),
             respuesta,
+            pausa,
+            consultas,
+            reemplazo: None,
+            direccion,
             _dir: dir,
             previo,
         }
@@ -8176,6 +8206,36 @@ mod tests {
                 .unwrap();
         }
 
+        /// Pausa (o reanuda) las respuestas de `CheckPermission`: en pausa, la consulta
+        /// entra (se cuenta en `consultas`) pero no contesta.
+        fn pausar(&self, pausada: bool) {
+            self.pausa.send_replace(pausada);
+        }
+
+        /// Reemplazo DIRECTO del dueño: una segunda conexión toma el nombre con
+        /// `ReplaceExisting` mientras la primera todavía lo tiene (permitió el reemplazo),
+        /// así que el dueño pasa de `Some(viejo)` a `Some(nuevo)` sin un `None` intermedio.
+        async fn reemplazar_dueno(&mut self) {
+            let nuevo = zbus::connection::Builder::address(self.direccion.as_str())
+                .unwrap()
+                .name("ar.net.vasak.os.Permissions")
+                .unwrap()
+                .replace_existing_names(true)
+                .serve_at(
+                    "/ar/net/vasak/os/Permissions",
+                    PermisosFalso {
+                        respuesta: self.respuesta.clone(),
+                        pausa: self.pausa.clone(),
+                        consultas: self.consultas.clone(),
+                    },
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            self.reemplazo = Some(nuevo);
+        }
+
         /// Mata el `dbus-daemon`: la conexión del suscriptor se cae y su stream se cierra.
         fn matar(&mut self) {
             if let Some(child) = self.child.as_mut() {
@@ -8467,6 +8527,100 @@ mod tests {
             Some(false),
             "la revocación ocurrida durante la caída se corta ANTES de volver a sano"
         );
+        assert!(soltar, "y se pidió soltar los botones");
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn ante_un_reemplazo_directo_del_dueno_no_se_inyecta_mientras_se_reconcilia() {
+        // Hallazgo de CodeRabbit: otro proceso toma el nombre con `ReplaceExisting` mientras
+        // el anterior lo tiene, así que llega `Some(nuevo)` SIN un `None` previo y la salud
+        // seguía en `true` durante la consulta de reconciliación: una sesión `Some(true)`
+        // seguía admitiendo aunque el maestro ya estuviera denegado.
+        let _env = ENV_LOCK.lock().await;
+        let mut bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let arranco_sano = esperar_salud(true).await;
+        let antes = cache_de(&state, "a").await;
+
+        // Se observan los cambios de dueño del nombre para comprobar que el reemplazo es
+        // directo (dueño viejo → dueño nuevo, sin pasar por «sin dueño»).
+        let dbus = zbus::fdo::DBusProxy::new(bus.servicio.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut cambios = dbus
+            .receive_name_owner_changed_with_args(&[(0, "ar.net.vasak.os.Permissions")])
+            .await
+            .unwrap();
+
+        // El maestro pasa a denegado y la consulta de reconciliación queda en vuelo.
+        bus.set_respuesta(false);
+        bus.pausar(true);
+        let consultas_previas = bus.consultas.load(Ordering::SeqCst);
+        bus.reemplazar_dueno().await;
+        let en_vuelo = tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.consultas.load(Ordering::SeqCst) == consultas_previas {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+
+        // Ventana: la reconciliación está en vuelo y el maestro ya es denegado.
+        let salud_en_ventana = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        let evento = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        let boton = tiene_boton_apretado(&*state.lock().await, "a");
+        let cache_en_ventana = cache_de(&state, "a").await;
+
+        // Se levanta la pausa: la reconciliación termina y corta la sesión.
+        bus.pausar(false);
+        let sano_de_nuevo = esperar_salud(true).await;
+        let cache = cache_de(&state, "a").await;
+        let soltar = se_pidio_soltar(&release);
+        let primer_cambio = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+        let otro_cambio = tokio::time::timeout(Duration::ZERO, cambios.next()).await;
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        let senal = primer_cambio
+            .expect("debía llegar el cambio de dueño")
+            .expect("el stream de dueño no debía cerrarse");
+        let args = senal.args().unwrap();
+        assert!(
+            args.old_owner().is_some() && args.new_owner().is_some(),
+            "control: el reemplazo es directo (Some→Some): {args:?}"
+        );
+        assert!(
+            otro_cambio.is_err(),
+            "control: no hubo un `None` intermedio ni otro cambio de dueño"
+        );
+        assert!(arranco_sano, "control: el watch arranca sano");
+        assert_eq!(antes, Some(true), "control: el arranque no cortó");
+        assert!(
+            en_vuelo,
+            "la consulta de reconciliación debía quedar en vuelo"
+        );
+        assert!(
+            !salud_en_ventana,
+            "la salud debe bajar ANTES de reconciliar, sin esperar un `None` previo"
+        );
+        assert!(
+            matches!(evento, InputAdmission::Done),
+            "en la ventana de reconciliación el evento se descarta, no se inyecta"
+        );
+        assert!(!boton, "y no se registra un press");
+        assert_eq!(
+            cache_en_ventana,
+            Some(true),
+            "control: en la ventana la sesión todavía no se cortó"
+        );
+        assert!(sano_de_nuevo, "al reconciliar el watch se re-sana");
+        assert_eq!(cache, Some(false), "la reconciliación corta la sesión");
         assert!(soltar, "y se pidió soltar los botones");
         drop(bus);
     }
