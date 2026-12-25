@@ -33,8 +33,8 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::FramedRead;
 use tracing::{debug, info, warn};
 use vasak_connect_protocol::wire::{
-    BatteryStatus, DeviceKind, FileOffer, MediaAction, Message, PeerInfo, PowerAction,
-    ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
+    BatteryStatus, DeviceKind, FileOffer, InputEvent, MediaAction, Message, PeerInfo,
+    PointerButton, PowerAction, ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
 };
 use vasak_connect_protocol::SecondScreenState;
 
@@ -282,6 +282,14 @@ pub struct Session {
     /// spawnear una tarea —y abrir otro diálogo— por cada evento mientras la
     /// persona todavía no contestó el primero.
     input_authorizing: bool,
+    /// Los botones del puntero que **esta** sesión dejó apretados (los que ruteó al
+    /// inyector sin su suelta). Es la cuenta por sesión del estado apretado,
+    /// **desacoplada** de [`Session::input_granted`]: decide si al cerrar, reemplazar
+    /// o resetearle el grant a la sesión hay que pedirle al inyector que suelte, aun
+    /// cuando una revocación o un reemplazo ya dejaron el cache en `None`. El inyector
+    /// es compartido y la suelta sigue siendo global (la suelta por par queda
+    /// pendiente, ver el PR); acá sólo se decide **cuándo** pedirla.
+    held_buttons: crate::input_inject::PressedButtons,
     outbound: mpsc::UnboundedSender<Outbound>,
 }
 
@@ -751,8 +759,18 @@ fn register_peer_session(
             // Terminar la sesión vieja antes de poner la nueva. Su tarea sale del
             // bucle al recibir `Shutdown`; su limpieza no tocará esta entrada porque
             // compara el id de sesión.
+            //
+            // Si la vieja dejó un botón apretado, soltarlo **acá**, antes de pisar su
+            // entrada: su tarea, al correr la limpieza, fallará el chequeo de propiedad
+            // (la ranura ya es de la nueva) y **saltará** la suelta, y la nueva entra
+            // con el registro de botones vacío. Sin esto el botón quedaría trabado.
             if let Some(old) = ch.sessions.get(device_id) {
                 let _ = old.outbound.send(Outbound::Shutdown);
+                if old.held_buttons.any_pressed() {
+                    if let Some(injector) = ch.input_injector.as_ref() {
+                        injector.sink().request_release_all();
+                    }
+                }
             }
         }
         SessionAdmission::Admit => {}
@@ -773,6 +791,7 @@ fn register_peer_session(
             battery: None,
             input_granted: None,
             input_authorizing: false,
+            held_buttons: crate::input_inject::PressedButtons::default(),
             outbound: out_tx,
         },
     );
@@ -995,15 +1014,17 @@ async fn handle_session<S>(
         if let Some(ch) = guard.channel.as_mut() {
             let current = ch.sessions.get(&device_id).map(|s| s.session_id);
             if owns_session_slot(current, session_id) {
-                // Si esta sesión tenía la entrada concedida pudo cerrarse con un
-                // botón apretado (el teléfono se desconectó a mitad de un clic). El
-                // inyector es compartido y su `recv` sólo corta al soltar el canal,
-                // así que hay que pedirle que suelte todo ahora, o el botón queda
-                // trabado en el compositor (arrastre eterno).
+                // Si esta sesión dejó un botón apretado pudo cerrarse a mitad de un
+                // clic (el teléfono se desconectó). El inyector es compartido y su
+                // `recv` sólo corta al soltar el canal, así que hay que pedirle que
+                // suelte ahora, o el botón queda trabado (arrastre eterno). Se decide
+                // por el registro por sesión, no por el cache de autorización: una
+                // revocación o un reemplazo pudieron dejarlo en `None` con el botón
+                // todavía apretado.
                 let release = ch
                     .sessions
                     .get(&device_id)
-                    .is_some_and(|s| session_close_should_release(s.input_granted));
+                    .is_some_and(|s| s.held_buttons.any_pressed());
                 ch.sessions.remove(&device_id);
                 if release {
                     if let Some(injector) = ch.input_injector.as_ref() {
@@ -1236,8 +1257,30 @@ where
                         guard.registry.save_or_log();
                     }
                     if let Some(ch) = guard.channel.as_mut() {
+                        // Si la sesión dejó un botón apretado hay que soltarlo **acá**,
+                        // de forma anticipada: al invalidar el cache de autorización más
+                        // abajo, la limpieza del cierre ya no lo dispararía y el botón
+                        // quedaría trabado. Se decide por el registro por sesión. La
+                        // suelta va antes de limpiar el registro.
+                        let release = ch
+                            .sessions
+                            .get(device_id)
+                            .is_some_and(|s| s.held_buttons.any_pressed());
+                        if release {
+                            if let Some(injector) = ch.input_injector.as_ref() {
+                                injector.sink().request_release_all();
+                            }
+                        }
                         if let Some(session) = ch.sessions.get_mut(device_id) {
                             session.paired = false;
+                            // Invalidar el cache de autorización al desaparear: un
+                            // re-pareo de **esta misma** sesión la dejaría `paired=true`
+                            // con el `Some(true)` viejo e inyectaría aun con el acceso
+                            // por par en `Unset`. En `None`, el próximo `Input` vuelve a
+                            // autorizar por el camino normal.
+                            session.input_granted = None;
+                            session.input_authorizing = false;
+                            session.held_buttons.clear();
                         }
                         // Cerrar la sesión del par que nos desapareó, igual que el
                         // desapareo local (`unpair_peer_core`): se encola el `Shutdown`
@@ -1339,6 +1382,15 @@ where
                 // Si no se pudo crear el inyector (sin compositor / filtro de
                 // globales), el evento se descarta sin romper (decisión 2).
                 InputGate::Granted => {
+                    // Rastro por sesión de los botones que esta sesión deja apretados,
+                    // para soltarlos al cerrarla, reemplazarla o resetearle el grant
+                    // —desacoplado del cache de autorización (806/3189/desapareo)—. Se
+                    // anota la **intención** del evento concedido, haya entrado al
+                    // inyector o se haya descartado por cola llena: soltar de más es
+                    // inocuo, no soltar deja un botón trabado.
+                    if let InputEvent::PointerButton { button, pressed } = &event {
+                        track_session_button(state, device_id, session_id, *button, *pressed).await;
+                    }
                     match input_sink(state).await {
                         // Entró, o se descartó por cola llena: en un flujo de puntero
                         // perder un delta es inocuo y el inyector sigue vivo. Sólo si
@@ -1367,7 +1419,7 @@ where
                 // un diálogo abierto) y este evento se descarta —el puntero espera a
                 // que se conceda—. El re-chequeo del pareo va DESPUÉS del permiso.
                 InputGate::Undecided => {
-                    if mark_input_authorizing(state, device_id).await {
+                    if mark_input_authorizing(state, device_id, session_id).await {
                         tokio::spawn(authorize_and_enable_input(
                             pure::sanitize_peer_name(&peer.name),
                             device_id.to_string(),
@@ -1682,7 +1734,19 @@ async fn input_sink(state: &Arc<Mutex<State>>) -> Option<(crate::input_inject::I
 /// una en vuelo y sigue sin decidirse. Devuelve `true` si el que llama debe
 /// spawnear la tarea de autorización; `false` si ya hay una (o la sesión se fue),
 /// para no abrir un segundo diálogo por el mismo flujo.
-async fn mark_input_authorizing(state: &Arc<Mutex<State>>, device_id: &str) -> bool {
+///
+/// Verifica la **propiedad de la ranura** ([`owns_session_slot`]) antes de tocar la
+/// bandera, igual que [`settle_input_grant`]: un lector viejo que vio `Undecided`,
+/// se suspendió y retomó tras un reemplazo no debe marcar la sesión **nueva**. Su
+/// tarea de autorización llevaría el `session_id` **viejo**, así que su `commit`
+/// vuelve sin bajar la bandera de la nueva —`owns_session_slot` falla allí— y la
+/// dejaría con la autorización trabada para siempre. Por eso sólo marca si la sesión
+/// que hoy ocupa el `device_id` es la que llama.
+async fn mark_input_authorizing(
+    state: &Arc<Mutex<State>>,
+    device_id: &str,
+    session_id: u64,
+) -> bool {
     let mut guard = state.lock().await;
     let Some(session) = guard
         .channel
@@ -1691,11 +1755,41 @@ async fn mark_input_authorizing(state: &Arc<Mutex<State>>, device_id: &str) -> b
     else {
         return false;
     };
+    if !owns_session_slot(Some(session.session_id), session_id) {
+        return false;
+    }
     if session.input_authorizing || session.input_granted.is_some() {
         return false;
     }
     session.input_authorizing = true;
     true
+}
+
+/// Anota en el registro por sesión el cambio de un botón del puntero, para decidir
+/// después si al cerrar, reemplazar o resetearle el grant hay que pedir una suelta.
+/// Sólo escribe si la sesión que hoy ocupa el `device_id` es la que ruteó el evento
+/// ([`owns_session_slot`]): un evento de una sesión ya reemplazada no debe contar
+/// contra la nueva.
+async fn track_session_button(
+    state: &Arc<Mutex<State>>,
+    device_id: &str,
+    session_id: u64,
+    button: PointerButton,
+    pressed: bool,
+) {
+    let mut guard = state.lock().await;
+    if let Some(session) = guard
+        .channel
+        .as_mut()
+        .and_then(|ch| ch.sessions.get_mut(device_id))
+    {
+        if !owns_session_slot(Some(session.session_id), session_id) {
+            return;
+        }
+        session
+            .held_buttons
+            .apply(crate::input_inject::linux_button_code(button), pressed);
+    }
 }
 
 /// Guarda la decisión del permiso `input` **en la sesión que la pidió** y baja la
@@ -1749,13 +1843,6 @@ fn should_try_create_injector(
 /// inyector nuevo que otra tarea ya recreó entre medio. Puro y medible.
 fn injector_generation_matches(current: Option<u64>, failed: u64) -> bool {
     current == Some(failed)
-}
-
-/// Si el cierre de una sesión debe pedir soltar todos los botones: sólo si tenía la
-/// entrada concedida, porque es la única que pudo dejar un botón apretado en el
-/// inyector compartido. Puro y medible.
-fn session_close_should_release(input_granted: Option<bool>) -> bool {
-    input_granted == Some(true)
 }
 
 /// Olvida el inyector de entrada cuando un envío lo encontró muerto, **sólo si
@@ -3308,20 +3395,28 @@ async fn unpair_peer_core(state: &Arc<Mutex<State>>, device_id: &str) -> Result<
     if let Some(ch) = guard.channel.as_mut() {
         ch.send_to(device_id, Message::Unpair);
         ch.shutdown(device_id);
-        // Si la sesión tenía la entrada concedida pudo quedar con un botón apretado:
-        // al desparear hay que soltarlo ya, sin esperar a que el cierre encolado se
-        // procese. El inyector es compartido, así que se le pide la suelta directo.
+        // Si la sesión dejó un botón apretado hay que soltarlo ya, sin esperar a que
+        // el cierre encolado se procese. El inyector es compartido, así que se le pide
+        // la suelta directo. Se decide por el registro por sesión, no por el cache de
+        // autorización, que acá se invalida.
         let release = ch
             .sessions
             .get(device_id)
-            .is_some_and(|s| session_close_should_release(s.input_granted));
-        if let Some(session) = ch.sessions.get_mut(device_id) {
-            session.paired = false;
-        }
+            .is_some_and(|s| s.held_buttons.any_pressed());
         if release {
             if let Some(injector) = ch.input_injector.as_ref() {
                 injector.sink().request_release_all();
             }
+        }
+        if let Some(session) = ch.sessions.get_mut(device_id) {
+            session.paired = false;
+            // Invalidar el cache de autorización al desaparear: un re-pareo de la
+            // misma sesión la dejaría `paired=true` con el `Some(true)` viejo e
+            // inyectaría aun con el acceso por par en `Unset`. En `None`, el próximo
+            // `Input` vuelve a autorizar por el camino normal.
+            session.input_granted = None;
+            session.input_authorizing = false;
+            session.held_buttons.clear();
         }
     }
     Ok(true)
@@ -3383,13 +3478,26 @@ pub async fn enable_input(state: &Arc<Mutex<State>>, device_id: &str) -> Result<
         // en `Granted`. En `None`, el próximo `Input` dispara el flujo de
         // autorización, que reconsulta el permiso maestro.
         let mut guard = state.lock().await;
-        if let Some(session) = guard
-            .channel
-            .as_mut()
-            .and_then(|ch| ch.sessions.get_mut(device_id))
-        {
-            session.input_granted = None;
-            session.input_authorizing = false;
+        if let Some(ch) = guard.channel.as_mut() {
+            // `EnableInput` también entra para un par ya habilitado que estaba
+            // inyectando. Si dejó un botón apretado, soltarlo **antes** de resetear el
+            // grant: el reset borra la condición que usa la limpieza del cierre, y si
+            // el teléfono se desconecta antes de la próxima autorización el botón
+            // quedaría trabado. Se decide por el registro por sesión.
+            let release = ch
+                .sessions
+                .get(device_id)
+                .is_some_and(|s| s.held_buttons.any_pressed());
+            if release {
+                if let Some(injector) = ch.input_injector.as_ref() {
+                    injector.sink().request_release_all();
+                }
+            }
+            if let Some(session) = ch.sessions.get_mut(device_id) {
+                session.input_granted = None;
+                session.input_authorizing = false;
+                session.held_buttons.clear();
+            }
         }
     }
     Ok(changed)
@@ -4488,6 +4596,7 @@ mod tests {
             battery: None,
             input_granted: None,
             input_authorizing: false,
+            held_buttons: crate::input_inject::PressedButtons::default(),
             outbound,
         };
         (session, rx)
@@ -5459,11 +5568,11 @@ mod tests {
     async fn la_consulta_del_permiso_se_lanza_una_sola_vez_por_sesion() {
         let (state, _rx) = state_with_input(true, None).await;
         assert!(
-            mark_input_authorizing(&state, "par").await,
+            mark_input_authorizing(&state, "par", 1).await,
             "el primer evento lanza la consulta"
         );
         assert!(
-            !mark_input_authorizing(&state, "par").await,
+            !mark_input_authorizing(&state, "par", 1).await,
             "con una consulta en vuelo, los eventos siguientes no abren otro diálogo"
         );
     }
@@ -5473,18 +5582,18 @@ mod tests {
         for granted in [true, false] {
             let (state, _rx) = state_with_input(true, Some(granted)).await;
             assert!(
-                !mark_input_authorizing(&state, "par").await,
+                !mark_input_authorizing(&state, "par", 1).await,
                 "la decisión (granted={granted}) se cachea: no se vuelve a preguntar"
             );
         }
         let (state, _rx) = state_with_input(true, None).await;
-        assert!(!mark_input_authorizing(&state, "fantasma").await);
+        assert!(!mark_input_authorizing(&state, "fantasma", 1).await);
     }
 
     #[tokio::test]
     async fn resolver_la_consulta_guarda_la_decision_y_baja_la_bandera() {
         let (state, _rx) = state_with_input(true, None).await;
-        assert!(mark_input_authorizing(&state, "par").await);
+        assert!(mark_input_authorizing(&state, "par", 1).await);
 
         settle_input_grant(&mut *state.lock().await, "par", 1, Some(false));
         {
@@ -5554,17 +5663,10 @@ mod tests {
         assert!(!injector_generation_matches(None, 7));
     }
 
-    #[test]
-    fn solo_suelta_al_cerrar_si_la_sesion_tenia_la_entrada_concedida() {
-        assert!(session_close_should_release(Some(true)));
-        assert!(!session_close_should_release(Some(false)));
-        assert!(!session_close_should_release(None));
-    }
-
     #[tokio::test]
     async fn la_decision_de_una_sesion_vieja_no_pisa_a_la_sesion_nueva() {
         let (state, _rx) = state_with_input(true, None).await;
-        assert!(mark_input_authorizing(&state, "par").await);
+        assert!(mark_input_authorizing(&state, "par", 1).await);
         // El diálogo lo lanzó otra sesión (id 999) que ya fue reemplazada por la
         // actual (id 1): su Some(false) no puede caer sobre la nueva.
         settle_input_grant(&mut *state.lock().await, "par", 999, Some(false));

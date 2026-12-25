@@ -44,13 +44,15 @@
 //! [`InputInjector::spawn`] falla limpio. No es un error de acá: es la primera de
 //! las dos puertas del diseño, y vive en otro repo (`vasak-wayfire-plugins`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::debug;
 use vasak_connect_protocol::wire::{InputEvent, PointerButton};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_pointer, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
@@ -70,6 +72,17 @@ pub fn linux_button_code(button: PointerButton) -> u32 {
         PointerButton::Left => 0x110,
         PointerButton::Right => 0x111,
         PointerButton::Middle => 0x112,
+    }
+}
+
+/// El bit que representa un botón del puntero en la máscara durable de sueltas
+/// forzadas. Un bit por botón alcanza: el contrato sólo transporta left/right/middle
+/// ([`PointerButton`]). Puro y aislado, como [`linux_button_code`].
+pub fn button_bit(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Left => 1 << 0,
+        PointerButton::Right => 1 << 1,
+        PointerButton::Middle => 1 << 2,
     }
 }
 
@@ -123,6 +136,20 @@ impl PressedButtons {
         self.codes.iter().copied().collect()
     }
 
+    /// Si queda algún botón apretado. Del lado del canal decide, por sesión, si al
+    /// cerrarla, reemplazarla o resetearle el grant hay que pedir una suelta —sin
+    /// mirar el cache de autorización, que una revocación o un reemplazo pueden
+    /// dejar en `None` con un botón todavía apretado—.
+    pub fn any_pressed(&self) -> bool {
+        !self.codes.is_empty()
+    }
+
+    /// Si un código concreto sigue apretado, para soltar sólo lo que está apretado
+    /// al honrar una suelta forzada.
+    pub fn is_pressed(&self, code: u32) -> bool {
+        self.codes.contains(&code)
+    }
+
     /// Olvida todos los botones apretados, tras soltarlos. Se usa después de una
     /// suelta explícita ([`InjectorCmd::ReleaseAll`]) para no volver a soltar lo ya
     /// soltado en la siguiente.
@@ -143,8 +170,11 @@ const INJECTOR_QUEUE_CAPACITY: usize = 1024;
 /// [`InputEvent`] del contrato de red: así se puede mandar la orden de **soltar
 /// todo** sin ensuciar el contrato ni esperar a que muera el hilo.
 enum InjectorCmd {
-    /// Un evento de entrada para aplicar sobre el puntero virtual.
-    Event(InputEvent),
+    /// Un evento de entrada para aplicar sobre el puntero virtual, con la **época de
+    /// suelta** vigente al encolarlo. Una pulsación cuya época quedó atrás de una
+    /// revocación ([`InjectorSink::request_release_all`]) es obsoleta: el hilo la
+    /// descarta en vez de volver a apretar el botón después de haber soltado.
+    Event { event: InputEvent, epoch: u64 },
     /// Soltar todos los botones que el par dejó apretados, ya. Se manda cuando la
     /// sesión se cierra, el par se desparea o se deniega el permiso `input`: sin
     /// esto, un botón apretado al desconectarse el teléfono quedaría trabado en el
@@ -200,14 +230,45 @@ fn should_release_all(flag_was_set: bool, cmd_is_release: bool) -> bool {
 pub struct InjectorSink {
     events: SyncSender<InjectorCmd>,
     release: Arc<AtomicBool>,
+    /// La **época de suelta**: [`InjectorSink::request_release_all`] la incrementa
+    /// para marcar una frontera. Toda pulsación encolada con una época anterior es
+    /// obsoleta —precede a la revocación— y el hilo la descarta, así una pulsación
+    /// vieja no vuelve a apretar un botón después de soltar.
+    release_epoch: Arc<AtomicU64>,
+    /// Máscara durable de las **sueltas** que la cola acotada descartó por estar
+    /// llena: un `pressed: false` perdido dejaría el botón trabado, así que se
+    /// registra acá y el hilo lo suelta en la próxima iteración, aunque su evento
+    /// nunca haya entrado en la cola. El movimiento y las **pulsaciones** sí pueden
+    /// descartarse: no mantienen ningún botón apretado.
+    force_release: Arc<AtomicU8>,
 }
 
 impl InjectorSink {
     /// Empuja un evento al inyector sin esperar. Si la cola está llena, lo
     /// **descarta** (flujo de puntero: un delta de más no importa) y lo informa;
     /// sólo si el hilo murió devuelve [`SendOutcome::InjectorGone`].
+    ///
+    /// Una **suelta** de botón es la excepción: si se descarta por cola llena, se
+    /// registra en la máscara durable [`InjectorSink::force_release`] para que el
+    /// hilo la honre igual; perderla dejaría el botón trabado.
     pub fn send_event(&self, event: InputEvent) -> SendOutcome {
-        classify_try_send(self.events.try_send(InjectorCmd::Event(event)))
+        // El bit de la suelta se calcula **antes** de mover el evento a la cola, para
+        // registrarlo si el envío se descarta.
+        let dropped_release_bit = match &event {
+            InputEvent::PointerButton {
+                button,
+                pressed: false,
+            } => Some(button_bit(*button)),
+            _ => None,
+        };
+        let epoch = self.release_epoch.load(Ordering::SeqCst);
+        let outcome = classify_try_send(self.events.try_send(InjectorCmd::Event { event, epoch }));
+        if outcome == SendOutcome::Dropped {
+            if let Some(bit) = dropped_release_bit {
+                self.force_release.fetch_or(bit, Ordering::SeqCst);
+            }
+        }
+        outcome
     }
 
     /// Pide soltar todos los botones apretados. **No se pierde** aunque la cola
@@ -215,6 +276,10 @@ impl InjectorSink {
     /// iteración) y recién después intenta despertar al hilo con una orden; si ese
     /// despertador no entra por cola llena, la bandera lo cubre.
     pub fn request_release_all(&self) {
+        // Mover la frontera de época **primero**: toda pulsación ya encolada queda con
+        // una época anterior y el hilo la descarta en vez de volver a apretar el botón
+        // después de esta suelta (una revocación no debe reabrirse con input viejo).
+        self.release_epoch.fetch_add(1, Ordering::SeqCst);
         // El orden importa: la bandera se pone **antes** de intentar encolar, para
         // que el hilo nunca procese el despertador sin ver la bandera.
         self.release.store(true, Ordering::SeqCst);
@@ -285,20 +350,38 @@ impl InputInjector {
         // El seat es opcional en el protocolo (el compositor elige si es `None`),
         // pero si lo tenemos se lo pasamos para que el puntero quede en el correcto.
         let pointer = manager.create_virtual_pointer(globals.seat.as_ref(), &handle, ());
-        connection
-            .flush()
+        flush_retrying(&connection)
             .map_err(|e| format!("no se pudo crear el puntero virtual: {e}"))?;
 
         let (events, rx) = std::sync::mpsc::sync_channel::<InjectorCmd>(INJECTOR_QUEUE_CAPACITY);
         let release = Arc::new(AtomicBool::new(false));
+        let release_epoch = Arc::new(AtomicU64::new(0));
+        let force_release = Arc::new(AtomicU8::new(0));
         let release_worker = release.clone();
+        let epoch_worker = release_epoch.clone();
+        let force_worker = force_release.clone();
         let worker = std::thread::Builder::new()
             .name("vasak-connect-input".into())
-            .spawn(move || run_injector(connection, queue, pointer, rx, release_worker))
+            .spawn(move || {
+                run_injector(
+                    connection,
+                    queue,
+                    pointer,
+                    rx,
+                    release_worker,
+                    epoch_worker,
+                    force_worker,
+                )
+            })
             .map_err(|e| format!("no se pudo arrancar el hilo de inyección: {e}"))?;
 
         Ok(Self {
-            sink: InjectorSink { events, release },
+            sink: InjectorSink {
+                events,
+                release,
+                release_epoch,
+                force_release,
+            },
             generation,
             _worker: worker,
         })
@@ -314,6 +397,8 @@ impl InputInjector {
             sink: InjectorSink {
                 events,
                 release: release.clone(),
+                release_epoch: Arc::new(AtomicU64::new(0)),
+                force_release: Arc::new(AtomicU8::new(0)),
             },
             generation,
             _worker: std::thread::spawn(|| {}),
@@ -335,6 +420,73 @@ impl InputInjector {
     }
 }
 
+/// Espera, como mucho, a que el socket de la conexión acepte escritura antes de
+/// reintentar un `flush` que dio `WouldBlock`, para no quemar CPU en un bucle de
+/// reintento. Un timeout o una interrupción vuelven al reintento, que re-evalúa el
+/// `flush`; el tope evita colgar el hilo si el fd nunca se vuelve escribible.
+const FLUSH_WRITABLE_TIMEOUT_MS: libc::c_int = 100;
+
+/// Espera (acotada) a que el fd acepte escritura. El hilo es síncrono y propio, así
+/// que puede bloquear sin tocar el runtime de Tokio.
+fn wait_writable(fd: BorrowedFd<'_>) {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` es un `pollfd` válido en la pila; `poll` sólo lo lee y escribe
+    // `revents`, y no retiene el puntero tras volver.
+    unsafe {
+        libc::poll(&mut pfd as *mut libc::pollfd, 1, FLUSH_WRITABLE_TIMEOUT_MS);
+    }
+}
+
+/// Vacía la conexión reintentando ante `WouldBlock`. El compositor puede aplicar
+/// contrapresión (su buffer de recepción se llena): `wayland-backend` documenta ese
+/// `WouldBlock` como **reintentable**, no como conexión caída. En vez de terminar la
+/// inyección y descartar lo pendiente, se espera a que el socket acepte escritura y
+/// se reintenta. Cualquier **otro** error sí es terminal y se devuelve.
+fn flush_retrying(connection: &Connection) -> Result<(), WaylandError> {
+    loop {
+        match connection.flush() {
+            Ok(()) => return Ok(()),
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_writable(connection.as_fd());
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+/// Suelta los botones marcados en una máscara de **sueltas forzadas** (las que una
+/// cola llena descartó, ver [`InjectorSink::force_release`]), sólo si siguen
+/// apretados. Devuelve si soltó alguno, para flushear nada más cuando hubo cambio.
+fn release_forced(
+    pointer: &ZwlrVirtualPointerV1,
+    pressed: &mut PressedButtons,
+    mask: u8,
+    time: u32,
+) -> bool {
+    let mut released = false;
+    for button in [
+        PointerButton::Left,
+        PointerButton::Right,
+        PointerButton::Middle,
+    ] {
+        if mask & button_bit(button) == 0 {
+            continue;
+        }
+        let code = linux_button_code(button);
+        if pressed.is_pressed(code) {
+            pointer.button(time, code, wl_pointer::ButtonState::Released);
+            pointer.frame();
+            pressed.apply(code, false);
+            released = true;
+        }
+    }
+    released
+}
+
 /// Suelta todos los botones que siguen apretados y vacía el registro, para no
 /// volver a soltarlos en la próxima suelta. Compartido entre la suelta explícita
 /// ([`InjectorCmd::ReleaseAll`]) y la de salida del bucle.
@@ -353,6 +505,11 @@ fn release_pressed(pointer: &ZwlrVirtualPointerV1, pressed: &mut PressedButtons,
 /// `release_flag` es la señal durable de **soltar todo**: aunque el despertador
 /// [`InjectorCmd::ReleaseAll`] se descarte por cola llena, la bandera se mira en
 /// cada iteración, así un botón apretado nunca queda trabado por un descarte.
+///
+/// `release_epoch` marca la frontera de la última revocación: una pulsación encolada
+/// con una época anterior es obsoleta y se descarta (no vuelve a apretar tras soltar).
+/// `force_release` lleva las sueltas que la cola llena descartó, que el hilo honra
+/// igual para que un `pressed: false` perdido no deje el botón trabado.
 fn run_injector(
     connection: Connection,
     // La cola de eventos del cliente Wayland. No se despacha: este inyector es de
@@ -363,6 +520,8 @@ fn run_injector(
     pointer: ZwlrVirtualPointerV1,
     rx: Receiver<InjectorCmd>,
     release_flag: Arc<AtomicBool>,
+    release_epoch: Arc<AtomicU64>,
+    force_release: Arc<AtomicU8>,
 ) {
     let start = Instant::now();
     // El protocolo pide una marca de tiempo monotónica en milisegundos; los ms
@@ -386,14 +545,25 @@ fn run_injector(
         let cmd_is_release = matches!(cmd, InjectorCmd::ReleaseAll);
         if should_release_all(flag_was_set, cmd_is_release) {
             release_pressed(&pointer, &mut pressed_buttons, time);
-            if let Err(err) = connection.flush() {
+            if let Err(err) = flush_retrying(&connection) {
                 debug!(error = %err, "se cayó la conexión con el compositor al soltar: termina la inyección");
                 break;
             }
         }
 
-        let event = match cmd {
-            InjectorCmd::Event(event) => event,
+        // Sueltas que la cola llena descartó: la máscara durable marca qué botones
+        // soltar ahora, aunque su `pressed: false` nunca haya entrado en la cola. Sin
+        // esto, un botón apretado quedaría trabado en el compositor.
+        let forced = force_release.swap(0, Ordering::SeqCst);
+        if forced != 0 && release_forced(&pointer, &mut pressed_buttons, forced, time) {
+            if let Err(err) = flush_retrying(&connection) {
+                debug!(error = %err, "se cayó la conexión con el compositor al soltar forzado: termina la inyección");
+                break;
+            }
+        }
+
+        let (event, epoch) = match cmd {
+            InjectorCmd::Event { event, epoch } => (event, epoch),
             // Ya se soltó todo arriba; el despertador no trae evento propio.
             InjectorCmd::ReleaseAll => continue,
         };
@@ -405,6 +575,13 @@ fn run_injector(
             }
             InputEvent::PointerButton { button, pressed } => {
                 let code = linux_button_code(button);
+                // Descartar una PULSACIÓN obsoleta: encolada antes de una frontera de
+                // suelta (una revocación movió la época). Reaplicarla volvería a apretar
+                // el botón después de haberlo soltado. Una SUELTA siempre se aplica: no
+                // puede dejar un botón trabado.
+                if pressed && epoch < release_epoch.load(Ordering::SeqCst) {
+                    continue;
+                }
                 pressed_buttons.apply(code, pressed);
                 let state = if pressed {
                     wl_pointer::ButtonState::Pressed
@@ -431,7 +608,7 @@ fn run_injector(
                 continue;
             }
         }
-        if let Err(err) = connection.flush() {
+        if let Err(err) = flush_retrying(&connection) {
             debug!(error = %err, "se cayó la conexión con el compositor: termina la inyección");
             break;
         }
@@ -637,6 +814,8 @@ mod tests {
         let sink = InjectorSink {
             events,
             release: release.clone(),
+            release_epoch: Arc::new(AtomicU64::new(0)),
+            force_release: Arc::new(AtomicU8::new(0)),
         };
         // Se llena la cola: el despertador de ReleaseAll no va a entrar.
         let ev = InputEvent::PointerMotion { dx: 1, dy: 1 };
@@ -646,7 +825,7 @@ mod tests {
         sink.request_release_all();
 
         // En la cola sólo está el evento viejo: el despertador se perdió…
-        assert!(matches!(rx.try_recv(), Ok(InjectorCmd::Event(_))));
+        assert!(matches!(rx.try_recv(), Ok(InjectorCmd::Event { .. })));
         assert!(rx.try_recv().is_err());
         // …pero la bandera durable quedó puesta, y el hilo suelta igual.
         let flag_was_set = release.swap(false, Ordering::SeqCst);
@@ -661,6 +840,8 @@ mod tests {
         let sink = InjectorSink {
             events,
             release: release.clone(),
+            release_epoch: Arc::new(AtomicU64::new(0)),
+            force_release: Arc::new(AtomicU8::new(0)),
         };
         sink.request_release_all();
         assert!(release.load(Ordering::SeqCst));
