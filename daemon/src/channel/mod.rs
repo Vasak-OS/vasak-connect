@@ -620,6 +620,104 @@ async fn dial_and_pair(
     Ok(())
 }
 
+/// El resultado de intentar dar de alta la sesión de un par en el registro.
+enum SessionRegistration {
+    /// Se dio de alta. `paired` es la confianza decidida **bajo el mismo candado**
+    /// que la inserción, no una lectura anterior que un desapareo pudo invalidar.
+    Admitted { paired: bool },
+    /// Un par pareado presentó **otra** huella: se rechaza (posible intermediario o
+    /// aparato reaprovisionado).
+    RejectedUntrusted,
+    /// Se alcanzó el tope de sesiones del canal.
+    RejectedFull,
+    /// No hay canal activo.
+    NoChannel,
+}
+
+/// Da de alta la sesión de un par de forma **atómica respecto de `unpin_peer`**.
+///
+/// Lee la huella fijada, decide la confianza (`paired`) y da de alta la sesión bajo
+/// el **mismo** préstamo mutable de `State`, sin soltar el candado en el medio. Esa
+/// atomicidad es lo que cierra el TOCTOU de pareo: si la decisión se tomara con un
+/// candado y la inserción con otro, un `unpin_peer` concurrente podría colarse en la
+/// ventana y dejar entrar una sesión con `paired = true` rancio —la huella ya no está
+/// fijada, pero la sesión queda de confianza y habilita el portapapeles
+/// (`broadcast_paired`) y la 2ª pantalla—. Leyendo la huella acá, el desapareo o es
+/// antes (y la sesión entra sin parear) o es después (y los caminos de desapareo, que
+/// toman el candado, marcan la sesión viva como no pareada y la cierran).
+///
+/// El tope de sesiones acota el gasto de memoria; un par que reconecta con el mismo
+/// certificado **reemplaza** su sesión en vez de sumar una, y para que eso acote de
+/// verdad hay que terminar la sesión vieja —si no, su tarea queda colgada hasta agotar
+/// el keepalive—. Las sesiones sin parear sólo llegan hasta `MAX - TRUSTED_RESERVE`:
+/// así un atacante no puede llenar el cupo con sesiones sin parear y dejar afuera a un
+/// par de confianza, que sí puede usar hasta `MAX`.
+#[allow(clippy::too_many_arguments)]
+fn register_peer_session(
+    state: &mut State,
+    device_id: &str,
+    fingerprint: &str,
+    name: &str,
+    kind: DeviceKind,
+    peer_ip: IpAddr,
+    session_id: u64,
+    out_tx: mpsc::UnboundedSender<Outbound>,
+) -> SessionRegistration {
+    // Decisión de confianza contra la huella fijada, leída bajo este mismo candado.
+    let pinned = state
+        .registry
+        .peer_fingerprint(device_id)
+        .map(str::to_string);
+    let decision = evaluate_peer_cert(fingerprint, pinned.as_deref());
+    if decision == TrustDecision::Reject {
+        return SessionRegistration::RejectedUntrusted;
+    }
+    let paired = decision == TrustDecision::Trusted;
+    let effective_max = if paired {
+        MAX_CONCURRENT_SESSIONS
+    } else {
+        MAX_CONCURRENT_SESSIONS - TRUSTED_RESERVE
+    };
+
+    let Some(ch) = state.channel.as_mut() else {
+        return SessionRegistration::NoChannel;
+    };
+    match admit_session(
+        ch.sessions.contains_key(device_id),
+        ch.sessions.len(),
+        effective_max,
+    ) {
+        SessionAdmission::Reject => return SessionRegistration::RejectedFull,
+        SessionAdmission::Replace => {
+            // Terminar la sesión vieja antes de poner la nueva. Su tarea sale del
+            // bucle al recibir `Shutdown`; su limpieza no tocará esta entrada porque
+            // compara el id de sesión.
+            if let Some(old) = ch.sessions.get(device_id) {
+                let _ = old.outbound.send(Outbound::Shutdown);
+            }
+        }
+        SessionAdmission::Admit => {}
+    }
+    ch.discovered.remove(device_id);
+    ch.sessions.insert(
+        device_id.to_string(),
+        Session {
+            name: name.to_string(),
+            kind,
+            fingerprint: fingerprint.to_string(),
+            peer_ip,
+            paired,
+            pair: PairingState::Idle,
+            dh_secret: None,
+            dh_public: Vec::new(),
+            session_id,
+            battery: None,
+            outbound: out_tx,
+        },
+    );
+    SessionRegistration::Admitted { paired }
+}
+
 /// Atiende una sesión TLS ya establecida, venga de donde venga.
 ///
 /// Intercambia `Hello`, decide la confianza y corre el bucle de la sesión:
@@ -692,78 +790,38 @@ async fn handle_session<S>(
     // confianza queda atada al certificado, no a un campo que el par elige.
     let device_id = device_id_from_fingerprint(&fingerprint);
 
-    // Decisión de confianza contra la huella fijada.
-    let decision = {
-        let guard = state.lock().await;
-        let pinned = guard
-            .registry
-            .peer_fingerprint(&device_id)
-            .map(str::to_string);
-        evaluate_peer_cert(&fingerprint, pinned.as_deref())
-    };
-    if decision == TrustDecision::Reject {
-        warn!(%device_id, "un par pareado presentó otro certificado: se rechaza");
-        return;
-    }
-    let paired = decision == TrustDecision::Trusted;
-
-    // Registrar la sesión y su canal de salida. El tope de sesiones acota el gasto
-    // de memoria; un par que reconecta con el mismo certificado **reemplaza** su
-    // sesión en vez de sumar una, y para que eso acote de verdad hay que terminar
-    // la sesión vieja —si no, su tarea queda colgada hasta agotar el keepalive—.
-    //
-    // Las sesiones sin parear sólo llegan hasta `MAX - TRUSTED_RESERVE`: así un
-    // atacante no puede llenar el cupo con sesiones sin parear y dejar afuera a un
-    // par de confianza, que sí puede usar hasta `MAX`.
-    let effective_max = if paired {
-        MAX_CONCURRENT_SESSIONS
-    } else {
-        MAX_CONCURRENT_SESSIONS - TRUSTED_RESERVE
-    };
+    // Dar de alta la sesión bajo un **único** candado que cubre tanto la decisión
+    // de confianza como la inserción en el registro: así son atómicas respecto de
+    // `unpin_peer`. Un desapareo concurrente (local o del par) no puede colarse
+    // entre leer la huella fijada y el alta, que es la ventana por la que una sesión
+    // entraba con `paired` rancio —y con eso habilitaba el portapapeles
+    // (`broadcast_paired`) y la 2ª pantalla—. Ver `register_peer_session`.
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
-    {
+    let paired = {
         let mut guard = state.lock().await;
-        let Some(ch) = guard.channel.as_mut() else {
-            return;
-        };
-        match admit_session(
-            ch.sessions.contains_key(&device_id),
-            ch.sessions.len(),
-            effective_max,
+        match register_peer_session(
+            &mut guard,
+            &device_id,
+            &fingerprint,
+            &peer.name,
+            peer.kind,
+            peer_addr.ip(),
+            session_id,
+            out_tx,
         ) {
-            SessionAdmission::Reject => {
+            SessionRegistration::RejectedUntrusted => {
+                warn!(%device_id, "un par pareado presentó otro certificado: se rechaza");
+                return;
+            }
+            SessionRegistration::RejectedFull => {
                 warn!(%device_id, "se alcanzó el tope de sesiones del canal: se rechaza");
                 return;
             }
-            SessionAdmission::Replace => {
-                // Terminar la sesión vieja antes de poner la nueva. Su tarea sale
-                // del bucle al recibir `Shutdown`; su limpieza no tocará esta
-                // entrada porque compara el id de sesión.
-                if let Some(old) = ch.sessions.get(&device_id) {
-                    let _ = old.outbound.send(Outbound::Shutdown);
-                }
-            }
-            SessionAdmission::Admit => {}
+            SessionRegistration::NoChannel => return,
+            SessionRegistration::Admitted { paired } => paired,
         }
-        ch.discovered.remove(&device_id);
-        ch.sessions.insert(
-            device_id.clone(),
-            Session {
-                name: peer.name.clone(),
-                kind: peer.kind,
-                fingerprint: fingerprint.clone(),
-                peer_ip: peer_addr.ip(),
-                paired,
-                pair: PairingState::Idle,
-                dh_secret: None,
-                dh_public: Vec::new(),
-                session_id,
-                battery: None,
-                outbound: out_tx,
-            },
-        );
-    }
+    };
     emit_peer_changed(&connection).await;
     info!(%device_id, paired, "sesión del canal abierta");
 
@@ -5122,5 +5180,141 @@ mod tests {
         // Densidad: 0 no; 1 sí.
         assert!(!ok(100, 100, 60_000, 0));
         assert!(ok(100, 100, 60_000, 1));
+    }
+
+    fn state_para_alta(pinned: Option<(&str, &str)>) -> State {
+        let mut registry = crate::registry::Registry::default();
+        if let Some((device_id, fingerprint)) = pinned {
+            registry.pin_peer(device_id, "Pixel 8", fingerprint, "2026-01-01T00:00:00Z");
+        }
+        State {
+            devices: HashMap::new(),
+            apps: HashMap::new(),
+            cameras: HashMap::new(),
+            windows: Default::default(),
+            webcam: Default::default(),
+            second_screen: Default::default(),
+            registry,
+            channel: Some(runtime(vec![])),
+        }
+    }
+
+    fn dar_de_alta(
+        state: &mut State,
+        device_id: &str,
+        fingerprint: &str,
+    ) -> (SessionRegistration, mpsc::UnboundedReceiver<Outbound>) {
+        let (out_tx, rx) = mpsc::unbounded_channel();
+        let result = register_peer_session(
+            state,
+            device_id,
+            fingerprint,
+            "Pixel 8",
+            DeviceKind::Phone,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            7,
+            out_tx,
+        );
+        (result, rx)
+    }
+
+    fn sesion_pareada(state: &State, device_id: &str) -> bool {
+        state.channel.as_ref().unwrap().sessions[device_id].paired
+    }
+
+    #[test]
+    fn el_par_con_la_huella_fijada_entra_pareado() {
+        let mut state = state_para_alta(Some(("par", "AA:BB")));
+        let (result, _rx) = dar_de_alta(&mut state, "par", "AA:BB");
+        assert!(matches!(
+            result,
+            SessionRegistration::Admitted { paired: true }
+        ));
+        assert!(sesion_pareada(&state, "par"));
+    }
+
+    #[test]
+    fn un_desapareo_antes_del_alta_no_deja_entrar_la_sesion_pareada() {
+        // Modela #52: el desapareo se cuela entre la decisión de confianza y el alta.
+        // Como el alta decide bajo el mismo candado, ve la huella ya desfijada.
+        let mut state = state_para_alta(Some(("par", "AA:BB")));
+        assert!(state.registry.unpin_peer("par"));
+        let (result, _rx) = dar_de_alta(&mut state, "par", "AA:BB");
+        assert!(matches!(
+            result,
+            SessionRegistration::Admitted { paired: false }
+        ));
+        assert!(
+            !sesion_pareada(&state, "par"),
+            "una sesión sin huella fijada no puede quedar de confianza"
+        );
+    }
+
+    #[test]
+    fn el_par_pareado_que_presenta_otra_huella_se_rechaza_sin_alta() {
+        let mut state = state_para_alta(Some(("par", "AA:BB")));
+        let (result, _rx) = dar_de_alta(&mut state, "par", "CC:DD");
+        assert!(matches!(result, SessionRegistration::RejectedUntrusted));
+        assert!(state.channel.as_ref().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn sin_canal_no_se_da_de_alta_la_sesion() {
+        let mut state = state_para_alta(Some(("par", "AA:BB")));
+        state.channel = None;
+        let (result, _rx) = dar_de_alta(&mut state, "par", "AA:BB");
+        assert!(matches!(result, SessionRegistration::NoChannel));
+    }
+
+    #[test]
+    fn una_reconexion_del_mismo_par_reemplaza_su_sesion() {
+        let mut state = state_para_alta(Some(("par", "AA:BB")));
+        let (vieja, mut rx_vieja) = session(true, 1);
+        state
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .insert("par".into(), vieja);
+        let (result, _rx) = dar_de_alta(&mut state, "par", "AA:BB");
+        assert!(matches!(
+            result,
+            SessionRegistration::Admitted { paired: true }
+        ));
+        assert!(matches!(rx_vieja.try_recv(), Ok(Outbound::Shutdown)));
+        let sessions = &state.channel.as_ref().unwrap().sessions;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions["par"].session_id, 7);
+    }
+
+    #[test]
+    fn con_el_cupo_lleno_de_sesiones_sin_parear_se_rechaza() {
+        let mut state = state_para_alta(Some(("conocido", "AA:BB")));
+        let mut rxs = Vec::new();
+        for i in 0..(MAX_CONCURRENT_SESSIONS - TRUSTED_RESERVE) {
+            let (s, rx) = session(false, 100 + i as u64);
+            rxs.push(rx);
+            state
+                .channel
+                .as_mut()
+                .unwrap()
+                .sessions
+                .insert(format!("otro{i}"), s);
+        }
+        let (result, _rx) = dar_de_alta(&mut state, "nuevo", "EE:FF");
+        assert!(matches!(result, SessionRegistration::RejectedFull));
+        assert!(!state
+            .channel
+            .as_ref()
+            .unwrap()
+            .sessions
+            .contains_key("nuevo"));
+
+        // La reserva: un par con huella fijada sí entra con el cupo sin parear lleno.
+        let (result, _rx2) = dar_de_alta(&mut state, "conocido", "AA:BB");
+        assert!(matches!(
+            result,
+            SessionRegistration::Admitted { paired: true }
+        ));
     }
 }
