@@ -3040,6 +3040,17 @@ async fn offer_and_serve_screencast(
     // la dejaría colgada en `accept()` reteniendo el puerto hasta su timeout. Si el
     // flujo activo ya no es el de este `id` (lo reemplazó otro entre el spawn y acá),
     // `attach_serve_task` no la guarda y la tarea se limpia sola.
+    //
+    // Ventana conocida (benigna, anotada y no cerrada acá): el `spawn` y el `attach`
+    // no son atómicos. Un corte concurrente que caiga **entre** los dos toma el
+    // `running` (con `serve_task` todavía en `None`), así que no aborta esta tarea;
+    // queda huérfana en `accept()` hasta `SCREENCAST_ACCEPT_TIMEOUT` (≤30 s)
+    // reteniendo el puerto efímero. Es inofensivo: el corte ya mató al helper, su
+    // `stdout` da EOF y `forward_screencast_frames` retorna sin servir un solo marco
+    // aunque un par pase el pinning —cero exposición de datos—, y el `attach` de
+    // abajo no la guarda (el flujo activo ya no es este `id`), así que se auto-sana en
+    // ≤30 s. Apretar la ventana —sostener el candado a través de `spawn`+`attach`—
+    // queda como mejora futura fuera del alcance de este PR.
     state
         .lock()
         .await
