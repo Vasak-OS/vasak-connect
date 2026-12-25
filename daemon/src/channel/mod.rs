@@ -7183,7 +7183,7 @@ mod tests {
     /// debe tener `ENV_LOCK`.
     struct BusDePermisos {
         child: Option<std::process::Child>,
-        _servicio: Option<zbus::Connection>,
+        servicio: Option<zbus::Connection>,
         _dir: std::path::PathBuf,
         previo: Option<std::ffi::OsString>,
     }
@@ -7197,6 +7197,13 @@ mod tests {
         fn check_permission(&self, _resource: &str, _detail: &str) -> bool {
             self.respuesta
         }
+
+        #[zbus(signal)]
+        async fn permission_changed(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            uid: u32,
+            resource_id: String,
+        ) -> zbus::Result<()>;
     }
 
     impl Drop for BusDePermisos {
@@ -7224,7 +7231,7 @@ mod tests {
             );
             return BusDePermisos {
                 child: None,
-                _servicio: None,
+                servicio: None,
                 _dir: dir,
                 previo,
             };
@@ -7265,7 +7272,7 @@ mod tests {
         std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &direccion);
         BusDePermisos {
             child: Some(child),
-            _servicio: Some(servicio),
+            servicio: Some(servicio),
             _dir: dir,
             previo,
         }
@@ -7933,5 +7940,53 @@ mod tests {
 
         assert!(keep, "la sesión sigue");
         assert!(!tiene_boton_apretado(&*state.lock().await, "par"));
+    }
+
+    impl BusDePermisos {
+        /// Emite `PermissionChanged(uid, recurso)` desde el servicio de mentira.
+        async fn emitir_cambio(&self, recurso: &str) {
+            let emitter = zbus::object_server::SignalEmitter::new(
+                self.servicio.as_ref().unwrap(),
+                "/ar/net/vasak/os/Permissions",
+            )
+            .unwrap();
+            PermisosFalso::permission_changed(&emitter, 1000, recurso.to_string())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn la_senal_de_cambio_del_maestro_input_corta_la_entrada_en_vivo() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(false)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+
+        // El suscriptor se engancha de forma asíncrona: se emite hasta que el corte
+        // se vea, con un techo, en vez de adivinar cuánto tarda en suscribirse.
+        let cortado = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                // Una señal de OTRO recurso no corta nada: sólo cuenta `input`.
+                bus.emitir_cambio("camera").await;
+                bus.emitir_cambio("input").await;
+                if cache_de(&state, "a").await == Some(false) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        watcher.abort();
+        assert!(
+            cortado.is_ok(),
+            "la señal de `input` debía cortar la sesión"
+        );
+        assert!(se_pidio_soltar(&release));
+        drop(bus);
     }
 }

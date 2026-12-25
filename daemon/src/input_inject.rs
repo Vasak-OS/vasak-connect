@@ -1235,4 +1235,39 @@ mod tests {
         drop(banco);
         let _ = lector.join();
     }
+
+    #[test]
+    fn la_orden_de_soltar_todo_libera_los_botones_apretados_sin_esperar_la_salida() {
+        let (pedidos, _) = correr_inyector(
+            vec![
+                evento_boton(PointerButton::Left, true, 0),
+                InjectorCmd::ReleaseAll,
+                evento_motion(0),
+            ],
+            0,
+            0,
+        );
+        // La suelta va antes del movimiento: no queda para la limpieza de salida.
+        assert_eq!(
+            pedidos,
+            vec![boton(LEFT, true), boton(LEFT, false), Pedido::Motion]
+        );
+    }
+
+    #[test]
+    fn el_scroll_y_las_teclas_no_traban_el_hilo_ni_se_confunden_con_botones() {
+        let scroll = InjectorCmd::Event {
+            event: InputEvent::PointerScroll { dx: 1, dy: -1 },
+            epoch: 0,
+        };
+        let tecla = InjectorCmd::Event {
+            event: InputEvent::Text {
+                text: "hola".into(),
+            },
+            epoch: 0,
+        };
+        let (pedidos, _) = correr_inyector(vec![scroll, tecla, evento_motion(0)], 0, 0);
+        // El teclado todavía se descarta; el movimiento posterior llega igual.
+        assert_eq!(pedidos, vec![Pedido::Motion]);
+    }
 }
