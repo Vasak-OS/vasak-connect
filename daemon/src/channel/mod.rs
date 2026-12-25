@@ -7736,4 +7736,202 @@ mod tests {
         assert!(!se_pidio_soltar(&release));
         let _ = std::fs::remove_dir_all(&cfg);
     }
+
+    /// Apunta `WAYLAND_DISPLAY` a un socket que no existe, para que crear el inyector
+    /// falle limpio aunque la prueba corra dentro de una sesión de escritorio real:
+    /// nunca debe tocar el compositor de quien corre las pruebas. Quien lo usa debe
+    /// tener `ENV_LOCK`.
+    struct SinCompositor(Option<std::ffi::OsString>);
+
+    impl SinCompositor {
+        fn nuevo() -> Self {
+            let previo = std::env::var_os("WAYLAND_DISPLAY");
+            std::env::set_var("WAYLAND_DISPLAY", "vasak-connect-prueba-no-existe");
+            Self(previo)
+        }
+    }
+
+    impl Drop for SinCompositor {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
+                None => std::env::remove_var("WAYLAND_DISPLAY"),
+            }
+        }
+    }
+
+    async fn sin_inyector(state: &Arc<Mutex<State>>) {
+        state.lock().await.channel.as_mut().unwrap().input_injector = None;
+    }
+
+    #[tokio::test]
+    async fn autorizar_con_el_maestro_concedido_asienta_el_cache_el_par_y_busca_el_inyector() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("autoriza-allowed");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let _compositor = SinCompositor::nuevo();
+        let _bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(None).await;
+        sin_inyector(&state).await;
+
+        authorize_and_enable_input("Pixel".into(), "a".into(), 1, state.clone()).await;
+
+        assert_eq!(cache_de(&state, "a").await, Some(true));
+        let guard = state.lock().await;
+        assert_eq!(
+            guard.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Granted
+        );
+        let ch = guard.channel.as_ref().unwrap();
+        assert!(
+            ch.input_injector_last_attempt.is_some(),
+            "intentó crear el inyector y, sin compositor, anotó el fallo para el backoff"
+        );
+        assert!(!ch.input_injector_creating);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn autorizar_con_el_maestro_denegado_revoca_al_par_y_suelta_los_botones() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("autoriza-denied");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let _bus = bus_de_permisos(Some(false)).await;
+        let (state, release) = state_con_dos_pares(None).await;
+
+        authorize_and_enable_input("Pixel".into(), "a".into(), 1, state.clone()).await;
+
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Revoked
+        );
+        assert!(se_pidio_soltar(&release));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn autorizar_con_el_maestro_no_disponible_deja_la_sesion_sin_decidir() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("autoriza-unavailable");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let _bus = bus_de_permisos(None).await;
+        let (state, release) = state_con_dos_pares(None).await;
+
+        authorize_and_enable_input("Pixel".into(), "a".into(), 1, state.clone()).await;
+
+        assert_eq!(cache_de(&state, "a").await, None);
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Unset
+        );
+        assert!(
+            !se_pidio_soltar(&release),
+            "no se toca el inyector compartido"
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn solo_se_olvida_el_inyector_muerto_de_la_generacion_que_fallo() {
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        forget_dead_injector(&state, 2).await;
+        assert!(
+            state
+                .lock()
+                .await
+                .channel
+                .as_ref()
+                .unwrap()
+                .input_injector
+                .is_some(),
+            "otra generación: no se pisa el inyector vivo"
+        );
+
+        forget_dead_injector(&state, 1).await;
+        assert!(state
+            .lock()
+            .await
+            .channel
+            .as_ref()
+            .unwrap()
+            .input_injector
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn la_creacion_del_inyector_se_reserva_una_vez_y_el_fallo_frena_el_reintento() {
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        sin_inyector(&state).await;
+
+        let generation = claim_injector_creation(&state).await;
+        assert!(
+            generation.is_some(),
+            "sin inyector ni creación en vuelo, se reserva"
+        );
+        assert!(
+            claim_injector_creation(&state).await.is_none(),
+            "con una creación en vuelo no se reserva otra"
+        );
+
+        finish_injector_creation(&state, Ok(Err("sin compositor".into()))).await;
+        {
+            let guard = state.lock().await;
+            let ch = guard.channel.as_ref().unwrap();
+            assert!(!ch.input_injector_creating, "baja la guarda");
+            assert!(ch.input_injector_last_attempt.is_some());
+        }
+        assert!(
+            claim_injector_creation(&state).await.is_none(),
+            "el backoff frena el reintento inmediato"
+        );
+
+        // Una creación exitosa deja el inyector y olvida el fallo previo.
+        {
+            let mut guard = state.lock().await;
+            guard.channel.as_mut().unwrap().input_injector_creating = true;
+        }
+        let (injector, _flag) = crate::input_inject::InputInjector::for_test(9);
+        finish_injector_creation(&state, Ok(Ok(injector))).await;
+        let guard = state.lock().await;
+        let ch = guard.channel.as_ref().unwrap();
+        assert_eq!(ch.input_injector.as_ref().unwrap().generation(), 9);
+        assert!(ch.input_injector_last_attempt.is_none());
+    }
+
+    #[tokio::test]
+    async fn un_evento_de_entrada_de_un_par_denegado_se_descarta_sin_tocar_nada() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let (_server, connection) = test_connection().await;
+        let (state, _rx) = state_with_paired_session(7);
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("par")
+            .unwrap()
+            .input_granted = Some(false);
+        let mut writer: Vec<u8> = Vec::new();
+
+        let keep = handle_message(
+            Message::Input(boton_izquierdo(true)),
+            "par",
+            7,
+            &peer_info(),
+            "yo",
+            "otro",
+            &mut writer,
+            &state,
+            &connection,
+        )
+        .await;
+
+        assert!(keep, "la sesión sigue");
+        assert!(!tiene_boton_apretado(&*state.lock().await, "par"));
+    }
 }
