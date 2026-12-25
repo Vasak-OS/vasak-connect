@@ -1927,6 +1927,7 @@ version = "0.15.0"
 dependencies = [
  "bytes",
  "dirs",
+ "futures-util",
  "hex",
  "hkdf",
  "jpeg-encoder",

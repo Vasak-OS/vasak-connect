@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use ring::agreement;
 use ring::rand::SystemRandom;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2434,7 +2435,7 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
     // Sana SÓLO tras suscribir Y reconciliar: recién ahora el stream cubre toda revocación
     // futura y lo perdido ya se reconcilió, así que admitir entrada vuelve a ser seguro.
     MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
-    loop {
+    'watch: loop {
         tokio::select! {
             // `PermissionChanged`: lo de siempre. `None` ⇒ se cerró el stream (cayó la
             // conexión/el bus) ⇒ a ciego y a reintentar.
@@ -2470,6 +2471,30 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
                     Some(Some(_)) => {
                         MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
                         apply_master_input_revocation(state).await;
+                        // `apply_master_input_revocation` recicla hasta ~1.5s y en ese lapso el
+                        // `select!` no polea `owner_changes`: si un TERCER dueño toma el nombre
+                        // mientras tanto, su `NameOwnerChanged` queda buffereada en el stream.
+                        // Re-sanar sin drenarla reabriría la admisión sobre un grant reconciliado
+                        // contra el dueño ANTERIOR (CWE-863). Con la salud en `false`, se vacían
+                        // acá y ahora los cambios de dueño ya disponibles; `now_or_never` no
+                        // espera por los que todavía no llegaron (esos los cubre el `select!`).
+                        loop {
+                            match owner_changes.next().now_or_never() {
+                                // Nada buffereado de inmediato: seguro re-sanar.
+                                None => break,
+                                // El stream se cerró: a ciego; se sale del watch (la salida hace
+                                // `store(false)`), como en los otros brazos.
+                                Some(None) => break 'watch,
+                                // El dueño desapareció: queda fail-closed, se sigue drenando.
+                                Some(Some(None)) => {}
+                                // Otro dueño ya buffereado: reconciliar de nuevo contra él antes
+                                // de volver a chequear si queda algo pendiente.
+                                Some(Some(Some(_))) => {
+                                    apply_master_input_revocation(state).await;
+                                }
+                            }
+                        }
+                        // Recién con la cola de dueños vacía vuelve a ser seguro admitir.
                         MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
                     }
                     // El stream de dueño se cerró (cayó la conexión): a ciego, igual que con

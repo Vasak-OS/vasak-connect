@@ -56,6 +56,10 @@ rustls-pki-types = "1"
 # dentro de un `select!` corrompe el flujo.
 tokio-util = { version = "0.7", features = ["codec"] }
 tokio-stream = "0.1"
+# `FutureExt::now_or_never`, para drenar sin bloquear los cambios de dueño ya
+# buffereados del watch del maestro antes de re-sanar la compuerta del KVM. Ya
+# está en el grafo (la trae zbus), así que declararla no agrega compilación.
+futures-util = { version = "0.3", default-features = false }
 bytes = "1"
 # Descubrimiento DNS-SD. Trae su propio hilo y entrega los eventos por un canal.
 mdns-sd = "0.22"
