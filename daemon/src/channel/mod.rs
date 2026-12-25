@@ -880,9 +880,12 @@ async fn handle_session<S>(
             }
         }
     }
-    // Si este par tenía una segunda pantalla, se corta: su destino (el teléfono) se
-    // fue, y el puente seguiría reportándose ocupado y la salida headless tomada.
-    stop_screencast_if_device(&state, &connection, &device_id).await;
+    // Si **esta** sesión tenía una segunda pantalla, se corta: su destino (el
+    // teléfono) se fue, y el puente seguiría reportándose ocupado y la salida
+    // headless tomada. Se acota al `session_id`: si entró una conexión de reemplazo
+    // con el mismo `device_id` y arrancó su propia pantalla, no hay que cortarle el
+    // flujo a la que nos reemplazó.
+    stop_screencast_if_device_and_session(&state, &connection, &device_id, session_id).await;
     emit_peer_changed(&connection).await;
     info!(%device_id, "sesión del canal cerrada");
 }
@@ -1089,8 +1092,21 @@ where
                     if let Some(session) = ch.sessions.get_mut(device_id) {
                         session.paired = false;
                     }
+                    // Cerrar la sesión del par que nos desapareó, igual que el
+                    // desapareo local (`unpair_peer_core`): se encola el `Shutdown`
+                    // que rompe el bucle de la sesión. El par ya no es de confianza;
+                    // si quiere, se reconecta y re-parea en una sesión nueva.
+                    ch.shutdown(device_id);
                 }
             }
+            // Si este par estaba recibiendo una segunda pantalla, se corta ya mismo
+            // al desaparear: ya no es de confianza, y la pantalla extendida seguiría
+            // transmitiéndole lo que haya en esa salida. Se acota al `session_id` para
+            // no cortarle el flujo a una conexión de reemplazo con el mismo
+            // `device_id`. El cierre de la sesión (recién encolado) también lo
+            // cortaría al pasar por la limpieza, pero acá se hace sin esperar a que el
+            // bucle procese el `Shutdown`.
+            stop_screencast_if_device_and_session(state, connection, device_id, session_id).await;
             emit_peer_changed(connection).await;
             info!(%device_id, "el par deshizo el pareo");
             true
@@ -2852,6 +2868,17 @@ async fn start_second_screen_stream(
     //    acá.
     validate_screencast_geometry(width, height, refresh_mhz, density)?;
 
+    // 0.5) Si ya hay una pantalla activa, cortar acá —antes de crear la salida
+    //      headless—: en este corte se transmite una sola a la vez y el `start` de
+    //      más abajo rebota por ocupado igual, pero sin este chequeo previo se
+    //      crearía una salida en Wayfire para destruirla enseguida. Cubre las dos
+    //      vías (red y D-Bus), que convergen acá. No reemplaza al `start` como puerta
+    //      final (hay una ventana entre este chequeo y él), sólo evita el trabajo de
+    //      más en el caso común.
+    if state.lock().await.second_screen.is_active() {
+        return Err("ya hay una segunda pantalla activa: se transmite una sola a la vez".into());
+    }
+
     // 1) La salida headless, por el socket IPC de Wayfire (sin allowlist). Si no se
     //    puede crear, no hay nada que limpiar todavía.
     let output = wayfire_ipc::create_headless_output(width, height)
@@ -2872,6 +2899,7 @@ async fn start_second_screen_stream(
         let mut guard = state.lock().await;
         guard.second_screen.start(screencast::StartParams {
             device_id: device_id.to_string(),
+            session_id,
             id: id.clone(),
             output: output.clone(),
             width,
@@ -2913,6 +2941,25 @@ async fn start_second_screen_stream(
             }
         }
         return Err(err);
+    }
+
+    // 4.5) Confirmar que el helper no murió apenas arrancó antes de dar éxito: que el
+    //      `spawn` haya andado no garantiza que el proceso siga vivo (un exec que
+    //      falla, un helper que sale enseguida). Es una comprobación inmediata, sin
+    //      espera: no prueba que la captura funcione ni que lleguen marcos —en este
+    //      corte la captura es un stub que falla a propósito, y un helper que muere
+    //      más tarde lo levanta el recolector o la tarea que sirve, que emiten el
+    //      cambio de estado—, pero cierra el caso de «el arranque devolvió éxito con
+    //      el helper ya muerto», que es lo que haría que la vía de D-Bus reportara
+    //      éxito en falso. Si murió, se limpia (destruye la salida, emite el estado)
+    //      y se devuelve el error.
+    let dead = {
+        let mut guard = state.lock().await;
+        guard.second_screen.confirm_still_running(&id).await
+    };
+    if let Some(stopped) = dead {
+        finish_screencast_teardown(state, connection, Some(stopped)).await;
+        return Err("el helper de captura murió apenas arrancó".into());
     }
 
     // 5) Quedó activa: avisar por D-Bus para que el panel la muestre.
@@ -2979,7 +3026,7 @@ async fn offer_and_serve_screencast(
         }
     }
 
-    tokio::spawn(serve_screencast(
+    let handle = tokio::spawn(serve_screencast(
         stdout,
         listener,
         acceptor,
@@ -2989,6 +3036,15 @@ async fn offer_and_serve_screencast(
         state.clone(),
         connection.clone(),
     ));
+    // Guardar la tarea en el puente para poder abortarla al cortar: si no, un corte
+    // la dejaría colgada en `accept()` reteniendo el puerto hasta su timeout. Si el
+    // flujo activo ya no es el de este `id` (lo reemplazó otro entre el spawn y acá),
+    // `attach_serve_task` no la guarda y la tarea se limpia sola.
+    state
+        .lock()
+        .await
+        .second_screen
+        .attach_serve_task(id, handle);
     Ok(())
 }
 
@@ -3011,6 +3067,15 @@ async fn serve_screencast(
     match serve_screencast_once(&mut stdout, &listener, &acceptor, &expected_fingerprint).await {
         Ok(()) => info!(%device_id, %id, "la segunda pantalla terminó"),
         Err(err) => debug!(%device_id, %id, %err, "la segunda pantalla terminó con error"),
+    }
+    // Antes de la limpieza, soltar la referencia que el puente tiene a **esta** tarea:
+    // el corte por id de abajo llama a `stop`, que aborta la tarea que sirve, y sin
+    // esto se abortaría a sí misma a mitad del desarmado. Un corte concurrente que
+    // llegue antes de esto sí la aborta —que es justo lo que se busca mientras espera
+    // en `accept()`—; si llega después, la tarea ya terminó sola.
+    {
+        let mut guard = state.lock().await;
+        guard.second_screen.detach_serve_task(&id);
     }
     // El `stdout` del helper se cierra al salir de esta función (lo suelta el
     // `drop`), lo que corta el helper por `kill_on_drop` si seguía vivo. La limpieza
@@ -3127,22 +3192,40 @@ async fn stop_screencast_by_id_and_device(
     finish_screencast_teardown(state, connection, stopped).await;
 }
 
-/// Corta la segunda pantalla si la activa es la de este par. La usa la limpieza al
-/// cerrarse la sesión del canal con ese `device_id`.
-async fn stop_screencast_if_device(
+/// Corta la segunda pantalla si la activa es de este par y la arrancó esta sesión.
+/// La usan la limpieza al cerrarse la sesión del canal con ese `device_id` y el
+/// desapareo remoto (`Message::Unpair`). Acotar al `session_id` evita cortarle el
+/// flujo a una conexión de reemplazo con el mismo `device_id`.
+async fn stop_screencast_if_device_and_session(
     state: &Arc<Mutex<State>>,
     connection: &zbus::Connection,
     device_id: &str,
+    session_id: u64,
 ) {
     let stopped = {
         let mut guard = state.lock().await;
-        guard.second_screen.stop_if_device(device_id).await
+        guard
+            .second_screen
+            .stop_if_device_and_session(device_id, session_id)
+            .await
     };
     finish_screencast_teardown(state, connection, stopped).await;
 }
 
 /// Termina el corte de una segunda pantalla: destruye la salida headless y emite la
 /// señal de D-Bus con el estado nuevo. No hace nada si no se cortó ninguna.
+///
+/// # Deuda conocida: una salida headless que no se pudo destruir queda huérfana
+///
+/// Si `destroy_headless_output` falla (Wayfire no contesta, el socket se cayó), la
+/// salida headless puede quedar viva en el compositor y acá sólo se registra el
+/// error, sin reintento ni reconciliación. Lo mismo del lado de crear: si la
+/// creación falla de forma ambigua (se mandó el pedido pero no llegó respuesta
+/// clara), puede haber quedado una salida que nunca se nombró y no se puede destruir
+/// porque no se conoce su nombre. Cerrarlo bien pide un registro de salidas
+/// pendientes de limpiar y un reconciliador que las barra contra lo que Wayfire
+/// reporta —un subsistema fuera del alcance de este corte MVP—. Seguimiento en el
+/// issue de la segunda pantalla (ver el cuerpo del PR).
 async fn finish_screencast_teardown(
     state: &Arc<Mutex<State>>,
     connection: &zbus::Connection,
@@ -3183,6 +3266,13 @@ pub async fn request_second_screen(
     refresh_mhz: u32,
     density: u32,
 ) -> Result<(), String> {
+    // Tomar el permiso del semáforo de segunda pantalla, igual que la vía del
+    // teléfono: acota los arranques en vuelo a uno. Sin esto, dos llamadas de D-Bus
+    // casi simultáneas crearían cada una su salida headless antes de que el `start`
+    // rebote a la segunda. Se sostiene hasta el final del arranque.
+    let _permit = second_screen_permit(state)
+        .await
+        .ok_or("ya hay un arranque de segunda pantalla en curso")?;
     let (session_id, fingerprint, connection) = {
         let guard = state.lock().await;
         let ch = guard.channel.as_ref().ok_or("el canal no está activo")?;
@@ -3255,6 +3345,18 @@ pub async fn stop_second_screen(state: &Arc<Mutex<State>>) -> bool {
 /// Es el respaldo del recolector periódico del servicio: la tarea que sirve el
 /// flujo normalmente nota el fin antes (su lectura de los marcos corta), pero si
 /// esa tarea no llegó a arrancar —el teléfono nunca se conectó— esto lo limpia.
+///
+/// # Deuda conocida: revocar el permiso no corta un flujo vivo
+///
+/// El permiso `second-screen` se consulta **una vez**, al arrancar. Si la persona lo
+/// revoca desde Privacidad y seguridad mientras una pantalla está transmitiendo, el
+/// flujo **no** se corta hasta que termina por otra vía (el teléfono se va, se corta
+/// a mano, el helper muere). Cerrar eso necesita o bien una señal de cambio de
+/// permiso en `vasak-permissions` —que hoy **no existe**: su única señal es
+/// `ConnectionObserved`— o un sondeo periódico del permiso guardado desde este
+/// recolector (con `query_permission_for`, que no abre diálogo). Las dos son trabajo
+/// fuera del alcance de este corte MVP y la de la señal toca otro repo. Seguimiento
+/// en el issue de la segunda pantalla (ver el cuerpo del PR).
 pub async fn reap_second_screen(state: &Arc<Mutex<State>>, connection: &zbus::Connection) {
     let stopped = {
         let mut guard = state.lock().await;
@@ -4429,6 +4531,218 @@ mod tests {
                 "debía rechazar {w}x{h} @ {r} mHz, densidad {d}"
             );
         }
+    }
+
+    // ── Segunda pantalla: desapareo remoto y arranque ────────────────────────
+
+    /// Un `zbus::Connection` par-a-par sobre un par de sockets, sin bus ni D-Bus de
+    /// sesión: alcanza para que las funciones que emiten señales corran de verdad.
+    /// Devuelve también el otro extremo, que tiene que seguir vivo.
+    async fn test_connection() -> (zbus::Connection, zbus::Connection) {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        let server = zbus::connection::Builder::unix_stream(a)
+            .server(guid)
+            .unwrap()
+            .p2p()
+            .build();
+        let client = zbus::connection::Builder::unix_stream(b).p2p().build();
+        let (server, client) = tokio::join!(server, client);
+        (server.unwrap(), client.unwrap())
+    }
+
+    /// Estado con una sesión pareada `par` (con su `session_id`) y el receptor de lo
+    /// que se le encola, para ver si se le pidió cerrar.
+    fn state_with_paired_session(
+        session_id: u64,
+    ) -> (Arc<Mutex<State>>, mpsc::UnboundedReceiver<Outbound>) {
+        let (s, rx) = session(true, session_id);
+        let rt = runtime(vec![("par", s)]);
+        let state = Arc::new(Mutex::new(State {
+            devices: HashMap::new(),
+            apps: HashMap::new(),
+            cameras: HashMap::new(),
+            windows: Default::default(),
+            webcam: Default::default(),
+            second_screen: Default::default(),
+            registry: Default::default(),
+            channel: Some(rt),
+        }));
+        (state, rx)
+    }
+
+    fn peer_info() -> PeerInfo {
+        PeerInfo {
+            device_id: "par".into(),
+            name: "Pixel 8".into(),
+            kind: DeviceKind::Phone,
+            protocol_version: PROTOCOL_VERSION,
+            fingerprint: String::new(),
+        }
+    }
+
+    fn fake_helper_script(dir: &tempfile::TempDir, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join("helper.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Arranca en el puente una pantalla de `par` para `session_id`. La salida se
+    /// llama distinto de cualquier `HEADLESS-N` real: el corte intenta destruirla.
+    fn start_bridge(state: &mut State, session_id: u64) {
+        state
+            .second_screen
+            .start(screencast::StartParams {
+                device_id: "par".into(),
+                session_id,
+                id: "s1".into(),
+                output: "PRUEBA-NO-EXISTE".into(),
+                width: 100,
+                height: 100,
+                refresh_mhz: 60_000,
+                density: 1,
+            })
+            .expect("arranca");
+    }
+
+    async fn drain_has_shutdown(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> bool {
+        let mut found = false;
+        while let Ok(msg) = rx.try_recv() {
+            found |= matches!(msg, Outbound::Shutdown);
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn el_desapareo_remoto_corta_el_flujo_aborta_al_lector_y_cierra_la_sesion() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        // El «lector» del flujo: una tarea que avisa al abortarse.
+        let (tx, aborted) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut guard = state.lock().await;
+            start_bridge(&mut guard, 7);
+            let handle = tokio::spawn(async move {
+                let _tx = tx;
+                std::future::pending::<()>().await;
+            });
+            guard.second_screen.attach_serve_task("s1", handle);
+        }
+        let mut writer: Vec<u8> = Vec::new();
+
+        let keep = handle_message(
+            Message::Unpair,
+            "par",
+            7,
+            &peer_info(),
+            "yo",
+            "otro",
+            &mut writer,
+            &state,
+            &connection,
+        )
+        .await;
+
+        assert!(keep);
+        assert!(
+            !state.lock().await.second_screen.is_active(),
+            "el par ya no es de confianza: no se le sigue transmitiendo"
+        );
+        assert!(
+            matches!(
+                tokio::time::timeout(std::time::Duration::from_millis(500), aborted).await,
+                Ok(Err(_))
+            ),
+            "el lector del flujo debía abortarse"
+        );
+        assert!(
+            drain_has_shutdown(&mut rx).await,
+            "se debía encolar el cierre de la sesión"
+        );
+        assert!(!state.lock().await.channel.as_ref().unwrap().sessions["par"].paired);
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[tokio::test]
+    async fn el_desapareo_de_una_sesion_vieja_no_corta_la_pantalla_de_la_de_reemplazo() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (_server, connection) = test_connection().await;
+        // La sesión viva es la 8 (reemplazó a la 7) y la pantalla es suya.
+        let (state, _rx) = state_with_paired_session(8);
+        start_bridge(&mut *state.lock().await, 8);
+        let mut writer: Vec<u8> = Vec::new();
+
+        // Llega el `Unpair` de la lectora VIEJA, la de la sesión 7.
+        handle_message(
+            Message::Unpair,
+            "par",
+            7,
+            &peer_info(),
+            "yo",
+            "otro",
+            &mut writer,
+            &state,
+            &connection,
+        )
+        .await;
+
+        assert!(
+            state.lock().await.second_screen.is_active(),
+            "la pantalla de la sesión de reemplazo sigue"
+        );
+        state.lock().await.second_screen.stop().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[tokio::test]
+    async fn arrancar_con_una_pantalla_activa_se_rechaza_antes_de_crear_la_salida() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, _rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let err = start_second_screen_stream(
+            &state,
+            &connection,
+            "par",
+            7,
+            800,
+            600,
+            60_000,
+            1,
+            String::new(),
+        )
+        .await
+        .unwrap_err();
+
+        // Con el chequeo, el rechazo es por «ya hay una»; sin él seguiría a crear la
+        // salida headless por el socket de Wayfire y el error sería otro.
+        assert!(err.contains("ya hay una segunda pantalla activa"), "{err}");
+        assert_eq!(
+            state.lock().await.second_screen.active_id(),
+            Some("s1"),
+            "la pantalla activa no se toca"
+        );
+        state.lock().await.second_screen.stop().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
     #[test]

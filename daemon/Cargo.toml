@@ -79,3 +79,5 @@ jpeg-encoder = "0.6"
 proptest = "1"
 # Directorios temporales para las pruebas de la caché de íconos.
 tempfile = "3"
+# Una conexión D-Bus par-a-par (sin bus) para probar los brazos que emiten señales.
+zbus = { version = "5", features = ["tokio", "p2p"] }

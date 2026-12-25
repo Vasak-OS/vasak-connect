@@ -101,9 +101,9 @@ impl From<std::io::Error> for WayfireError {
 ///
 /// Primero `$WAYFIRE_SOCKET`, que es lo que exporta Wayfire con el plugin `ipc`.
 /// Si no está en el entorno del servicio de usuario, se cae al nombre por omisión
-/// dentro de `$XDG_RUNTIME_DIR`. Que la variable no llegue al servicio es un
-/// riesgo anotado en el diseño; el fallback cubre el caso común de una sola
-/// sesión Wayland.
+/// dentro de `$XDG_RUNTIME_DIR`, armado con [`default_socket_name`] a partir de
+/// `$WAYLAND_DISPLAY`. Que la variable no llegue al servicio es un riesgo anotado
+/// en el diseño; el fallback cubre el caso común de una sola sesión Wayland.
 pub fn socket_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("WAYFIRE_SOCKET") {
         if !path.is_empty() {
@@ -114,7 +114,25 @@ pub fn socket_path() -> Option<PathBuf> {
     if runtime.is_empty() {
         return None;
     }
-    Some(PathBuf::from(runtime).join("wayfire-wayland-1.socket"))
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    let display = if display.is_empty() {
+        "wayland-1"
+    } else {
+        display.as_str()
+    };
+    Some(PathBuf::from(runtime).join(default_socket_name(display)))
+}
+
+/// El nombre del socket IPC por omisión que Wayfire crea dentro de
+/// `$XDG_RUNTIME_DIR` para un `wayland_display` dado.
+///
+/// Wayfire 0.11 lo nombra `wayfire-<display>-.socket` —con un guion **después**
+/// del nombre del display, antes de `.socket`—, p. ej. `wayfire-wayland-1-.socket`
+/// para `WAYLAND_DISPLAY=wayland-1`. Ese guion de más es fácil de perder: sin él se
+/// arma un nombre que no existe y la conexión falla con [`WayfireError::NoSocket`].
+/// Pura para poder probar el nombre sin un `$XDG_RUNTIME_DIR` ni un Wayfire vivos.
+fn default_socket_name(wayland_display: &str) -> String {
+    format!("wayfire-{wayland_display}-.socket")
 }
 
 /// El JSON del pedido para crear una salida headless de `width`×`height`.
@@ -619,26 +637,62 @@ mod tests {
     }
 
     #[test]
+    fn el_nombre_por_omision_lleva_el_guion_antes_de_socket() {
+        // Wayfire 0.11 arma `wayfire-<display>-.socket`: el guion final antes de
+        // `.socket` es parte del nombre real y no se puede omitir.
+        assert_eq!(
+            default_socket_name("wayland-1"),
+            "wayfire-wayland-1-.socket"
+        );
+        assert_eq!(
+            default_socket_name("wayland-0"),
+            "wayfire-wayland-0-.socket"
+        );
+    }
+
+    #[test]
     fn el_socket_sale_de_wayfire_socket_y_si_no_del_runtime_dir() {
         let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let prev_sock = std::env::var_os("WAYFIRE_SOCKET");
         let prev_run = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_disp = std::env::var_os("WAYLAND_DISPLAY");
 
         std::env::set_var("WAYFIRE_SOCKET", "/tmp/w.sock");
         assert_eq!(socket_path(), Some(PathBuf::from("/tmp/w.sock")));
 
+        // Sin `$WAYFIRE_SOCKET` se arma el nombre por omisión con `$WAYLAND_DISPLAY`,
+        // con el guion final antes de `.socket`.
         std::env::set_var("WAYFIRE_SOCKET", "");
         std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-1");
         assert_eq!(
             socket_path(),
-            Some(PathBuf::from("/run/user/1000/wayfire-wayland-1.socket"))
+            Some(PathBuf::from("/run/user/1000/wayfire-wayland-1-.socket"))
+        );
+
+        // Un display distinto se refleja en el nombre.
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-2");
+        assert_eq!(
+            socket_path(),
+            Some(PathBuf::from("/run/user/1000/wayfire-wayland-2-.socket"))
+        );
+
+        // Sin `$WAYLAND_DISPLAY` se usa `wayland-1` por omisión.
+        std::env::remove_var("WAYLAND_DISPLAY");
+        assert_eq!(
+            socket_path(),
+            Some(PathBuf::from("/run/user/1000/wayfire-wayland-1-.socket"))
         );
 
         std::env::remove_var("WAYFIRE_SOCKET");
         std::env::remove_var("XDG_RUNTIME_DIR");
         assert_eq!(socket_path(), None);
 
-        for (k, v) in [("WAYFIRE_SOCKET", prev_sock), ("XDG_RUNTIME_DIR", prev_run)] {
+        for (k, v) in [
+            ("WAYFIRE_SOCKET", prev_sock),
+            ("XDG_RUNTIME_DIR", prev_run),
+            ("WAYLAND_DISPLAY", prev_disp),
+        ] {
             match v {
                 Some(v) => std::env::set_var(k, v),
                 None => std::env::remove_var(k),

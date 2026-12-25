@@ -78,6 +78,11 @@ impl std::error::Error for ScreencastError {}
 pub struct StartParams {
     /// `device_id` del par del canal que recibe la pantalla.
     pub device_id: String,
+    /// `session_id` de la sesión del canal que pidió la pantalla. Identifica **esta**
+    /// conexión, no sólo el par: si entra una sesión de reemplazo con el mismo
+    /// `device_id`, su `session_id` es otro, y la limpieza al cerrarse una sesión no
+    /// debe cortar el flujo de la que la reemplazó.
+    pub session_id: u64,
     /// Id de este flujo, el mismo del [`vasak_connect_protocol::wire::Message::ScreencastOffer`].
     pub id: String,
     /// La salida headless ya creada en Wayfire, p. ej. `HEADLESS-1`.
@@ -98,6 +103,7 @@ pub struct Stopped {
 
 struct Running {
     device_id: String,
+    session_id: u64,
     id: String,
     output: String,
     width: u32,
@@ -105,6 +111,14 @@ struct Running {
     /// El proceso del helper. Su salida estándar ya se tomó (la lee la tarea que
     /// sirve el side-stream); acá queda para poder matarlo al cortar.
     child: Child,
+    /// La tarea que sirve el side-stream, mientras espera la conexión del teléfono o
+    /// reenvía marcos. Se guarda para poder **abortarla** al cortar: sin esto, un
+    /// corte (desde el escritorio, por desapareo o al cerrarse la sesión) mata al
+    /// helper y destruye la salida, pero la tarea seguiría colgada en `accept()`
+    /// reteniendo el puerto hasta su timeout. La fija [`ScreencastBridge::attach_serve_task`]
+    /// una vez spawneada; la tarea la quita con [`ScreencastBridge::detach_serve_task`]
+    /// antes de su propia limpieza para no abortarse a sí misma a mitad de camino.
+    serve_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// La única segunda pantalla, si hay una.
@@ -142,6 +156,34 @@ impl ScreencastBridge {
     /// El id del flujo activo, si hay alguno.
     pub fn active_id(&self) -> Option<&str> {
         self.running.as_ref().map(|r| r.id.as_str())
+    }
+
+    /// Si hay un flujo activo ahora mismo.
+    pub fn is_active(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Fija la tarea que sirve el side-stream, para poder abortarla al cortar. Sólo
+    /// la fija si el flujo activo es el de este `id` (si entre medio lo reemplazó
+    /// otro, la tarea vieja no es de este `running` y no se guarda).
+    pub fn attach_serve_task(&mut self, id: &str, task: tokio::task::JoinHandle<()>) {
+        match self.running.as_mut() {
+            Some(running) if running.id == id => running.serve_task = Some(task),
+            // El flujo cambió o ya no hay: la tarea no es de este `running`. No se
+            // aborta acá —puede estar terminando sola—; su propio cierre limpia.
+            _ => {}
+        }
+    }
+
+    /// Suelta la referencia a la tarea que sirve el side-stream sin abortarla, si es
+    /// la de este `id`. La llama la propia tarea justo antes de su limpieza, para que
+    /// un corte concurrente no la aborte a mitad del desarmado.
+    pub fn detach_serve_task(&mut self, id: &str) {
+        if let Some(running) = self.running.as_mut() {
+            if running.id == id {
+                running.serve_task = None;
+            }
+        }
     }
 
     /// Arranca el helper de captura y devuelve su salida estándar, de donde la
@@ -187,11 +229,13 @@ impl ScreencastBridge {
 
         self.running = Some(Running {
             device_id: params.device_id,
+            session_id: params.session_id,
             id: params.id,
             output: params.output,
             width: params.width,
             height: params.height,
             child,
+            serve_task: None,
         });
 
         Ok(stdout)
@@ -202,6 +246,14 @@ impl ScreencastBridge {
     /// `None` si no había ninguna.
     pub async fn stop(&mut self) -> Option<Stopped> {
         let mut running = self.running.take()?;
+        // Abortar la tarea que sirve el side-stream si sigue referenciada: así un
+        // corte no la deja colgada en `accept()` reteniendo el puerto hasta su
+        // timeout. La tarea se auto-desreferencia antes de su propia limpieza
+        // (`detach_serve_task`), así que acá sólo queda una tarea que todavía no
+        // terminó.
+        if let Some(task) = running.serve_task.take() {
+            task.abort();
+        }
         let _ = running.child.kill().await;
         info!(device_id = %running.device_id, output = %running.output, "segunda pantalla cortada");
         Some(Stopped {
@@ -234,10 +286,45 @@ impl ScreencastBridge {
         }
     }
 
-    /// Corta sólo si la pantalla activa es la de este par. Se usa cuando la sesión
-    /// del canal con ese par se cierra.
-    pub async fn stop_if_device(&mut self, device_id: &str) -> Option<Stopped> {
-        if self.active_device() == Some(device_id) {
+    /// Corta sólo si la pantalla activa es de **este par** Y la arrancó **esta
+    /// sesión** (mismo `session_id`). Lo usan la limpieza al cerrarse una sesión del
+    /// canal y el desapareo remoto: si entró una conexión de reemplazo con el mismo
+    /// `device_id` y arrancó su propia pantalla, su `session_id` es otro, así que la
+    /// sesión que se cierra no le corta el flujo a la que la reemplazó.
+    pub async fn stop_if_device_and_session(
+        &mut self,
+        device_id: &str,
+        session_id: u64,
+    ) -> Option<Stopped> {
+        let matches = self
+            .running
+            .as_ref()
+            .is_some_and(|r| r.device_id == device_id && r.session_id == session_id);
+        if matches {
+            self.stop().await
+        } else {
+            None
+        }
+    }
+
+    /// Comprueba, justo después de arrancar, que el helper de este `id` no haya
+    /// muerto ya (un exec que falla, un helper que sale apenas arranca). Si murió,
+    /// corta y devuelve lo de la limpieza; si sigue vivo —o el flujo activo no es el
+    /// de este `id`—, `None`.
+    ///
+    /// Es una comprobación **inmediata**, sin espera: confirma que el arranque llegó
+    /// a producir un proceso vivo, no que la captura funcione ni que lleguen marcos
+    /// (en este corte la captura es un stub que falla a propósito; que un helper que
+    /// muere más tarde corte el flujo lo nota [`reap`] o la tarea que sirve, que
+    /// emiten el cambio de estado). Cierra el hueco de «el arranque devolvió éxito
+    /// aunque el helper ya no estaba».
+    pub async fn confirm_still_running(&mut self, id: &str) -> Option<Stopped> {
+        let dead = match self.running.as_mut() {
+            Some(running) if running.id == id => matches!(running.child.try_wait(), Ok(Some(_))),
+            _ => return None,
+        };
+        if dead {
+            warn!(%id, "segunda pantalla: el helper de captura murió apenas arrancó");
             self.stop().await
         } else {
             None
@@ -267,15 +354,20 @@ impl ScreencastBridge {
     }
 }
 
+/// Serializa las pruebas, de este módulo y de `channel`, que fijan
+/// `VASAK_CONNECT_SCREENCAST_BIN`: es una variable del proceso entero.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    /// `helper_path` lee una variable del entorno del proceso: las pruebas que la
-    /// tocan van de a una.
-    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // `helper_path` lee una variable del entorno del proceso: las pruebas que la
+    // tocan van de a una, también las de otros módulos (`channel`).
+    use super::TEST_ENV_LOCK as ENV;
 
     /// Un helper falso: un guion que reemplaza al binario empaquetado.
     fn fake_helper(dir: &tempfile::TempDir, body: &str) -> String {
@@ -288,6 +380,7 @@ mod tests {
     fn params(device: &str, id: &str) -> StartParams {
         StartParams {
             device_id: device.into(),
+            session_id: 1,
             id: id.into(),
             output: "HEADLESS-1".into(),
             width: 2400,
@@ -504,7 +597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_if_device_corta_solo_la_pantalla_de_ese_par() {
+    async fn stop_if_device_and_session_corta_solo_si_coinciden_el_par_y_la_sesion() {
         let _env = ENV.lock().await;
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var(
@@ -513,14 +606,167 @@ mod tests {
         );
 
         let mut bridge = ScreencastBridge::default();
-        bridge.start(params("pixel", "s1")).unwrap();
+        assert!(bridge
+            .stop_if_device_and_session("pixel", 1)
+            .await
+            .is_none());
+        let mut p = params("pixel", "s1");
+        p.session_id = 7;
+        bridge.start(p).unwrap();
 
         // Se cierra la sesión de otro par: la pantalla de «pixel» sigue.
-        assert!(bridge.stop_if_device("otro").await.is_none());
+        assert!(bridge.stop_if_device_and_session("otro", 7).await.is_none());
+        // Se cierra la sesión VIEJA del mismo par (la reemplazó la 7): sigue.
+        assert!(bridge
+            .stop_if_device_and_session("pixel", 6)
+            .await
+            .is_none());
         assert!(bridge.state().active);
 
-        assert!(bridge.stop_if_device("pixel").await.is_some());
+        assert!(bridge
+            .stop_if_device_and_session("pixel", 7)
+            .await
+            .is_some());
         assert!(!bridge.state().active);
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    /// Una tarea que se queda esperando para siempre y avisa cuando se la suelta
+    /// (se aborta): al soltarse el emisor, el receptor ve el canal cerrado.
+    fn parked_task() -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<()>().await;
+        });
+        (handle, rx)
+    }
+
+    async fn was_aborted(rx: tokio::sync::oneshot::Receiver<()>) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_millis(500), rx).await,
+            Ok(Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn cortar_aborta_la_tarea_que_sirve_el_flujo() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper(&dir, "exec sleep 30"),
+        );
+        let mut bridge = ScreencastBridge::default();
+        bridge.start(params("pixel", "s1")).unwrap();
+        let (handle, rx) = parked_task();
+        bridge.attach_serve_task("s1", handle);
+
+        bridge.stop().await.expect("había una");
+        assert!(was_aborted(rx).await, "la tarea que sirve debía abortarse");
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[tokio::test]
+    async fn una_tarea_soltada_o_de_otro_flujo_no_se_aborta_al_cortar() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper(&dir, "exec sleep 30"),
+        );
+        let mut bridge = ScreencastBridge::default();
+        bridge.start(params("pixel", "s1")).unwrap();
+
+        // La tarea se suelta a sí misma antes de su limpieza: el corte no la aborta
+        // (si no, se abortaría a mitad de su propio desarmado).
+        let (handle, rx) = parked_task();
+        bridge.attach_serve_task("s1", handle);
+        bridge.detach_serve_task("s1");
+        // Una tarea de otro flujo no se guarda.
+        let (other, other_rx) = parked_task();
+        bridge.attach_serve_task("otro-id", other);
+
+        bridge.stop().await.expect("había una");
+        assert!(!was_aborted(rx).await, "la soltada no debe abortarse");
+        assert!(
+            !was_aborted(other_rx).await,
+            "la ajena no se guarda ni se aborta"
+        );
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[tokio::test]
+    async fn is_active_dice_si_hay_un_flujo() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper(&dir, "exec sleep 30"),
+        );
+        let mut bridge = ScreencastBridge::default();
+        assert!(!bridge.is_active());
+        bridge.start(params("pixel", "s1")).unwrap();
+        assert!(bridge.is_active());
+        bridge.stop().await;
+        assert!(!bridge.is_active());
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[tokio::test]
+    async fn un_helper_que_muere_al_arrancar_se_detecta_y_se_corta() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("VASAK_CONNECT_SCREENCAST_BIN", fake_helper(&dir, "exit 1"));
+
+        let mut bridge = ScreencastBridge::default();
+        bridge.start(params("pixel", "s1")).unwrap();
+        // Sin esperar a una captura real: sólo a que el proceso ya haya salido.
+        let mut stopped = None;
+        for _ in 0..100 {
+            stopped = bridge.confirm_still_running("s1").await;
+            if stopped.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stopped = stopped.expect("el helper murió y el arranque debe fallar");
+        assert_eq!(
+            (stopped.id.as_str(), stopped.output.as_str()),
+            ("s1", "HEADLESS-1")
+        );
+        assert!(!bridge.is_active());
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[tokio::test]
+    async fn un_helper_vivo_o_un_id_ajeno_no_se_cortan_al_confirmar() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper(&dir, "exec sleep 30"),
+        );
+        let mut bridge = ScreencastBridge::default();
+        assert!(bridge.confirm_still_running("s1").await.is_none());
+        bridge.start(params("pixel", "s1")).unwrap();
+        assert!(bridge.confirm_still_running("s1").await.is_none());
+        assert!(bridge.confirm_still_running("otro").await.is_none());
+        assert!(bridge.is_active());
+        bridge.stop().await;
+
+        // Un helper muerto de OTRO flujo tampoco se corta por un id que no es el suyo.
+        std::env::set_var("VASAK_CONNECT_SCREENCAST_BIN", fake_helper(&dir, "exit 1"));
+        use tokio::io::AsyncReadExt;
+        let mut stdout = bridge.start(params("pixel", "s2")).unwrap();
+        // Su salida se cierra cuando el helper sale: ya murió.
+        stdout.read_to_end(&mut Vec::new()).await.unwrap();
+        assert!(bridge.confirm_still_running("s1").await.is_none());
+        assert!(bridge.is_active());
+        bridge.stop().await;
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
