@@ -3054,6 +3054,12 @@ async fn offer_and_serve_screencast(
     // spawnearla con el guard tomado no la bloquea ni genera deadlock.
     let orphan = {
         let mut guard = state.lock().await;
+        // La pantalla de este `id` tiene que seguir siendo la activa: un `stop`
+        // entre `start()` y acá la pudo quitar sin desaparear. Si ya no es la
+        // activa, cortar sin ofertar ni spawnear —no hay flujo que servir—.
+        if guard.second_screen.active_id() != Some(id) {
+            return Err("la segunda pantalla se cortó mientras se preparaba la oferta".into());
+        }
         let ch = guard.channel.as_ref().ok_or("el canal no está activo")?;
         let session = ch
             .sessions
@@ -4823,14 +4829,13 @@ mod tests {
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
-    #[tokio::test]
-    async fn el_caller_aborta_la_tarea_huerfana_cuando_el_attach_la_rechaza() {
-        let (_server, connection) = test_connection().await;
-        let (state, mut rx) = state_with_paired_session(7);
-        state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
-        // No hay `running` (un corte concurrente se lo llevó entre el spawn y el
-        // attach): `attach_serve_task` va a devolver la tarea sin guardarla.
-        assert!(!state.lock().await.second_screen.is_active());
+    /// Llama a la oferta con un helper falso y devuelve su resultado junto con el receptor
+    /// de la sesión, para comprobar que no se encoló nada.
+    async fn offer_with_fake_helper(
+        state: &Arc<Mutex<State>>,
+        connection: &zbus::Connection,
+        id: &str,
+    ) -> Result<(), String> {
         let mut helper = tokio::process::Command::new("sleep")
             .arg("30")
             .stdout(std::process::Stdio::piped())
@@ -4838,38 +4843,59 @@ mod tests {
             .spawn()
             .expect("lanza sleep");
         let stdout = helper.stdout.take().unwrap();
-
-        offer_and_serve_screencast(&state, &connection, "par", 7, "s1", String::new(), stdout)
-            .await
-            .expect("la oferta sale aunque el attach rechace la tarea");
-
-        // El puerto que se le anunció al par es el del listener que tiene la tarea.
-        let port = loop {
-            match rx.try_recv().expect("se encola la oferta") {
-                Outbound::Send(Message::ScreencastOffer { payload_port, .. }) => {
-                    break payload_port
-                }
-                _ => continue,
-            }
-        };
-        // Si la tarea huérfana se abortó, su listener se soltó y el puerto se puede
-        // volver a abrir; si siguiera viva, colgada en `accept()`, el puerto seguiría
-        // ocupado. Se sondea con un `bind` (no con una conexión, que haría terminar
-        // a la tarea por su cuenta) y se cede el turno al ejecutor en vez de dormir.
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if TcpListener::bind(("0.0.0.0", port)).await.is_ok() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert!(
-            closed.is_ok(),
-            "la tarea huérfana debía abortarse y soltar el puerto {port}"
-        );
+        let result =
+            offer_and_serve_screencast(state, connection, "par", 7, id, String::new(), stdout)
+                .await;
         let _ = helper.kill().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn sin_flujo_activo_la_oferta_falla_sin_ofertar_ni_spawnear() {
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
+        // Sin `running`: un corte se lo llevó entre `start()` y la oferta.
+        assert!(!state.lock().await.second_screen.is_active());
+
+        let err = offer_with_fake_helper(&state, &connection, "s1")
+            .await
+            .expect_err("sin flujo activo no hay oferta");
+
+        assert!(err.contains("se cortó"), "error inesperado: {err}");
+        assert!(
+            rx.try_recv().is_err(),
+            "no se debe encolar ningún mensaje al par"
+        );
+    }
+
+    // Determinista, sin timing: el flujo activo del puente ya no es el de este `id`
+    // (un `stop` seguido de otro `start`, o un `stop` a secas) al entrar a la oferta.
+    // Sin el chequeo de `active_id` la oferta salía igual y se spawneaba la tarea que
+    // sirve; con él, falla antes de encolar nada.
+    #[tokio::test]
+    async fn si_el_flujo_activo_ya_no_es_el_de_este_id_la_oferta_falla_sin_encolar_nada() {
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
+        // El flujo activo es otro (`s1`); la oferta es del que se cortó (`viejo`).
+        start_bridge(&mut *state.lock().await, 7);
+
+        let err = offer_with_fake_helper(&state, &connection, "viejo")
+            .await
+            .expect_err("el flujo de otro id no se ofrece");
+
+        assert!(err.contains("se cortó"), "error inesperado: {err}");
+        assert!(
+            rx.try_recv().is_err(),
+            "no se debe encolar ninguna oferta para un flujo que ya no es el activo"
+        );
+        assert_eq!(
+            state.lock().await.second_screen.active_id(),
+            Some("s1"),
+            "el flujo activo ajeno no se toca"
+        );
+        state.lock().await.second_screen.stop().await;
     }
 
     /// Espera a que el puerto del flujo (el de la oferta) se pueda volver a abrir: señal
@@ -4945,13 +4971,10 @@ mod tests {
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
-    // La carrera real: un corte concurrente (como un `Unpair`) está esperando el candado
-    // mientras la oferta spawnea la tarea. Con spawn y attach bajo el mismo candado, el
-    // corte ya encuentra la tarea guardada. Se encola al cortador detrás de la oferta y,
-    // sea cual sea el orden en que el ejecutor los programe, el resultado debe ser el
-    // mismo: flujo cortado y puerto liberado, sin tarea colgada.
+    // Un `stop` justo antes de la oferta: el flujo se cortó tras `start()`. La oferta
+    // debe fallar sin encolar nada y sin dejar tarea que sirva.
     #[tokio::test]
-    async fn un_corte_concurrente_a_la_oferta_no_deja_la_tarea_que_sirve_colgada() {
+    async fn un_corte_antes_de_la_oferta_la_hace_fallar_sin_ofertar() {
         let _env = screencast::TEST_ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var(
@@ -4962,58 +4985,17 @@ mod tests {
         let (state, mut rx) = state_with_paired_session(7);
         state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
         start_bridge(&mut *state.lock().await, 7);
-        let mut helper = tokio::process::Command::new("sleep")
-            .arg("30")
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("lanza sleep");
-        let stdout = helper.stdout.take().unwrap();
+        assert!(state.lock().await.second_screen.stop().await.is_some());
 
-        // Se retiene el candado para que la oferta y el cortador queden encolados.
-        let held = state.lock().await;
-        let offer = {
-            let (state, connection) = (state.clone(), connection.clone());
-            tokio::spawn(async move {
-                offer_and_serve_screencast(
-                    &state,
-                    &connection,
-                    "par",
-                    7,
-                    "s1",
-                    String::new(),
-                    stdout,
-                )
-                .await
-            })
-        };
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        let cutter = {
-            let state = state.clone();
-            tokio::spawn(async move { state.lock().await.second_screen.stop().await.is_some() })
-        };
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        drop(held);
-
-        offer
+        let err = offer_with_fake_helper(&state, &connection, "s1")
             .await
-            .unwrap()
-            .expect("la oferta sale aunque haya un corte detrás");
-        assert!(cutter.await.unwrap(), "el corte encontró el flujo activo");
-        let port = offered_port(&mut rx);
+            .expect_err("tras el corte no hay oferta");
+
+        assert!(err.contains("se cortó"), "error inesperado: {err}");
         assert!(
-            !state.lock().await.second_screen.is_active(),
-            "el flujo quedó cortado"
+            rx.try_recv().is_err(),
+            "no se debe encolar ningún mensaje al par"
         );
-        assert!(
-            port_gets_released(port).await,
-            "la tarea que sirve no debe quedar colgada reteniendo el puerto {port}"
-        );
-        let _ = helper.kill().await;
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
