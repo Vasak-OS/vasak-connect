@@ -1192,9 +1192,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
 dependencies = [
  "unicode-ident",
 ]
@@ -1908,7 +1908,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vasak-connect-daemon"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "bytes",
  "dirs",
@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-connect-protocol"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "hex",
  "hkdf",
