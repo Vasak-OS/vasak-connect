@@ -127,6 +127,17 @@ pub async fn puede(recurso: &str, detalle: &str) -> Result<(), String> {
 /// pudo preguntar (ausente, timeout, respuesta inesperada). El toggle de entrada
 /// la usa por [`can_control_input`] para no confundir un «no» con un fallo.
 async fn query_permission(recurso: &str, detalle: &str) -> Result<bool, String> {
+    query_permission_timeout(recurso, detalle, ESPERA).await
+}
+
+/// Igual que [`query_permission`], pero con el `espera` explícito. El re-check en vivo
+/// del maestro ([`recheck_input_master`]) usa un timeout **corto** en vez de [`ESPERA`]:
+/// no hay diálogo del otro lado, es una reconsulta de un permiso ya decidido.
+async fn query_permission_timeout(
+    recurso: &str,
+    detalle: &str,
+    espera: Duration,
+) -> Result<bool, String> {
     let connection = zbus::Connection::system()
         .await
         .map_err(|e| format!("no se pudo hablar con el servicio de permisos: {e}"))?;
@@ -140,7 +151,7 @@ async fn query_permission(recurso: &str, detalle: &str) -> Result<bool, String> 
         &argumentos,
     );
 
-    let respuesta = tokio::time::timeout(ESPERA, llamada)
+    let respuesta = tokio::time::timeout(espera, llamada)
         .await
         .map_err(|_| format!("el permiso de {recurso} no se contestó a tiempo"))?
         .map_err(|e| format!("no se pudo consultar el permiso de {recurso}: {e}"))?;
@@ -149,6 +160,61 @@ async fn query_permission(recurso: &str, detalle: &str) -> Result<bool, String> 
         .body()
         .deserialize()
         .map_err(|e| format!("respuesta inesperada del servicio de permisos: {e}"))
+}
+
+/// Timeout del re-check en vivo del maestro ([`recheck_input_master`]). Corto a
+/// propósito: a diferencia de [`ESPERA`] (120s, para que una persona lea un diálogo),
+/// acá no hay diálogo —es una reconsulta de un permiso ya decidido, que contesta al
+/// toque—. El disparador es la señal `PermissionChanged`, que llega justo cuando el
+/// servicio pudo quedar un instante inalcanzable; con 120s el cache `Some(true)` viejo
+/// seguiría inyectando hasta dos minutos antes de que el kill-switch concluya nada.
+const RECHECK_ESPERA: Duration = Duration::from_millis(500);
+
+/// Intentos del re-check corto antes de concluir [`InputPermission::Unavailable`]. Un
+/// par de reintentos absorbe un blip momentáneo del bus sin alargar la revocación.
+const RECHECK_INTENTOS: u32 = 3;
+
+/// Re-consulta el permiso maestro de entrada ([`INPUT`]) para el **corte en vivo**, con
+/// timeout corto y reintento. A diferencia de [`can_control_input`] —la consulta inicial,
+/// que puede abrir un diálogo y espera [`ESPERA`]—, acá se reconsulta un permiso ya
+/// decidido: corta al primer `Allowed`/`Denied` claro y, si los intentos se agotan en
+/// fallo, concluye `Unavailable`. Lo usa el canal al recibir `PermissionChanged`.
+pub async fn recheck_input_master(detail: &str) -> InputPermission {
+    for _ in 0..RECHECK_INTENTOS {
+        match query_permission_timeout(INPUT, detail, RECHECK_ESPERA).await {
+            Ok(true) => return InputPermission::Allowed,
+            Ok(false) => return InputPermission::Denied,
+            Err(_) => continue,
+        }
+    }
+    InputPermission::Unavailable
+}
+
+/// Proxy mínimo para **suscribirse** a la señal `PermissionChanged` del servicio de
+/// permisos: lleva `(uid, resource_id)` y avisa que un permiso cambió (concesión o
+/// revocación), para reaccionar en vivo. El resto de la interfaz se usa por `call_method`
+/// crudo ([`query_permission_timeout`]); este proxy existe sólo por la señal.
+#[zbus::proxy(
+    interface = "ar.net.vasak.os.Permissions",
+    default_service = "ar.net.vasak.os.Permissions",
+    default_path = "/ar/net/vasak/os/Permissions"
+)]
+pub trait PermissionsEvents {
+    #[zbus(signal)]
+    fn permission_changed(&self, uid: u32, resource_id: String) -> zbus::Result<()>;
+}
+
+/// Abre una conexión al bus del **sistema** y arma el proxy de eventos. Conexión
+/// persistente aparte —como [`query_permission_timeout`] abre una por consulta, pero el
+/// suscriptor la mantiene viva mientras escucha—. Si el servicio no está, falla y quien
+/// llama sigue sin revocación en vivo: el gate por-evento ya falla cerrado para lo nuevo.
+pub async fn connect_permissions_events() -> Result<PermissionsEventsProxy<'static>, String> {
+    let connection = zbus::Connection::system()
+        .await
+        .map_err(|e| format!("no se pudo hablar con el servicio de permisos: {e}"))?;
+    PermissionsEventsProxy::new(&connection)
+        .await
+        .map_err(|e| format!("no se pudo armar el proxy de eventos de permisos: {e}"))
 }
 
 #[cfg(test)]

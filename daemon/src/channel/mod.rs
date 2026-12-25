@@ -64,6 +64,17 @@ static NEXT_SEND_ID: AtomicU64 = AtomicU64::new(0);
 /// único con el que se casa su `ScreencastStop`.
 static NEXT_SCREENCAST_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Época del permiso maestro de entrada. Se incrementa cada vez que llega un
+/// `PermissionChanged` del recurso `input` (ver [`apply_master_input_revocation`]).
+///
+/// Cierra una carrera (TOCTOU) del corte en vivo: una autorización en vuelo
+/// ([`authorize_and_enable_input`]) pudo consultar el permiso **antes** de que la
+/// revocación aterrice y traer `Allowed`; sin esto, su `commit` escribiría
+/// `Some(true)` **después** del corte y lo reabriría. `authorize_and_enable_input`
+/// captura la época al arrancar y [`commit_input_authorization`] se niega a asentar
+/// `Some(true)` si la época se movió mientras tanto —lo trata como no disponible—.
+static MASTER_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Cada cuánto se manda un `Ping` para mantener viva la sesión y notar un corte
 /// que el socket todavía no reportó.
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -533,6 +544,11 @@ pub async fn run(connection: zbus::Connection, state: Arc<Mutex<State>>) {
     // El descubrimiento por mDNS: anunciarse y navegar. Vive en su propia tarea
     // porque `mdns-sd` entrega los eventos por un canal propio.
     spawn_discovery(&identity, &name, port, state.clone(), connection.clone());
+
+    // Escucha `PermissionChanged` del servicio de permisos para cortar la entrada EN
+    // VIVO cuando se revoca el maestro `input` (CWE-863). En su propia tarea y
+    // resiliente: si el servicio no está, reintenta y el canal arranca igual.
+    spawn_master_input_watch(state.clone());
 
     let acceptor = TlsAcceptor::from(server_cfg);
     let connector = TlsConnector::from(client_cfg);
@@ -1866,12 +1882,17 @@ async fn authorize_and_enable_input(
     session_id: u64,
     state: Arc<Mutex<State>>,
 ) {
+    // La época del maestro-input **antes** de consultar: si una revocación en vivo
+    // la mueve durante el diálogo, `commit` descarta un `Some(true)` rancio (FIX
+    // TOCTOU, ver [`MASTER_INPUT_EPOCH`]).
+    let authorize_epoch = MASTER_INPUT_EPOCH.load(Ordering::SeqCst);
     // El diálogo puede estar abierto un buen rato: la consulta va **fuera** del
     // candado. La reconciliación con el estado por par —que una `RevokeInput`
     // pudo cambiar mientras tanto— y la escritura van adentro, bajo un único
     // candado, en [`commit_input_authorization`].
     let master = crate::permiso::can_control_input(&detail).await;
-    match commit_input_authorization(&state, &device_id, session_id, master).await {
+    match commit_input_authorization(&state, &device_id, session_id, master, authorize_epoch).await
+    {
         // Concedido y par aún habilitado: recién ahora se abre la conexión al
         // compositor (el cache ya quedó en `Some(true)` junto con el par en
         // `Granted`, atómicamente).
@@ -1988,6 +2009,7 @@ async fn commit_input_authorization(
     device_id: &str,
     session_id: u64,
     master: crate::permiso::InputPermission,
+    authorize_epoch: u64,
 ) -> Option<bool> {
     let mut guard = state.lock().await;
     // ¿Sigue esta sesión ocupando la ranura del par? Si un reemplazo la tomó
@@ -2009,7 +2031,21 @@ async fn commit_input_authorization(
     // Releído bajo ESTE candado: una `RevokeInput` que entró durante el diálogo ya
     // dejó el par en `Revoked`, y esa revocación debe ganar.
     let current_peer = guard.registry.peer_input_access(device_id);
-    let auth = resolve_input_authorization(master, still_paired, current_peer);
+    let mut auth = resolve_input_authorization(master, still_paired, current_peer);
+    // FIX TOCTOU: si el maestro-input se revocó MIENTRAS esta autorización consultaba
+    // (la época se movió), un `Some(true)` calculado a partir de un `Allowed` rancio
+    // reabriría el corte que `apply_master_input_revocation` acaba de hacer. Se lo trata
+    // como no disponible: cache `None` (el próximo evento re-consulta) y el par no se
+    // toca. Ver [`MASTER_INPUT_EPOCH`]. El barrido de `apply_...` cubre el orden inverso
+    // (si esta escritura llega antes del bump, el barrido la pisa después).
+    if matches!(auth.cache, Some(true))
+        && MASTER_INPUT_EPOCH.load(Ordering::SeqCst) != authorize_epoch
+    {
+        auth = InputAuthorization {
+            cache: None,
+            persist: None,
+        };
+    }
     // Las dos escrituras, juntas, bajo el mismo candado.
     settle_input_grant(&mut guard, device_id, session_id, auth.cache);
     let peer_changed = persist_peer_input_access(&mut guard, device_id, session_id, auth.persist);
@@ -2082,6 +2118,114 @@ async fn request_injector_release_all(state: &Arc<Mutex<State>>) {
     {
         injector.sink().request_release_all();
     }
+}
+
+/// Detalle para el re-check del maestro `input` en vivo. No identifica un teléfono —el
+/// maestro es de toda la máquina— y no cambia la decisión: sólo alimentaría un diálogo,
+/// que en una reconsulta de un permiso ya decidido no se abre.
+const MASTER_RECHECK_DETAIL: &str = "revocación en vivo del control de entrada";
+
+/// Reacciona a un `PermissionChanged` del maestro `input` cortando (o reconciliando) EN
+/// VIVO **todas** las sesiones, sin esperar al próximo evento del par. Es el kill-switch
+/// del CWE-863: hasta acá el cache `Some(true)` sobrevivía a una revocación del Resource
+/// maestro y el teléfono seguía inyectando.
+///
+/// Barre todas las sesiones porque la señal trae `(uid, resource_id)` sin `device_id` y
+/// el maestro es de toda la máquina. Primero mueve [`MASTER_INPUT_EPOCH`] para invalidar
+/// cualquier autorización en vuelo (FIX TOCTOU), después reconsulta con timeout corto
+/// ([`crate::permiso::recheck_input_master`]) y asienta según el resultado:
+/// - **Denegado** (autoritativo): cada sesión concedida (`Some(true)`) pasa a `Some(false)`.
+/// - **No disponible** (tras los reintentos): cada concedida pasa a `None` —corta igual
+///   (el hot path no inyecta en `None`) y se auto-cura: el próximo evento re-consulta—.
+/// - **Concedido**: sólo se levanta un `Some(false)` rancio a `None` (una concesión en
+///   vivo, o un blip recuperado); una sesión ya `Some(true)` se deja como está.
+///
+/// Todo **en memoria**: el maestro es un interruptor global por-uid, ortogonal al estado
+/// por par ([`crate::registry::PeerInputAccess`]); no se rutea por [`revoke_input`], que
+/// persistiría `Revoked` y dejaría a cada par revocado tras re-habilitar el maestro. El
+/// inyector compartido se suelta una sola vez (idempotente, «soltar de más es inocuo»).
+async fn apply_master_input_revocation(state: &Arc<Mutex<State>>) {
+    use crate::permiso::InputPermission;
+    // Mover la época ANTES de reconsultar y de barrer: invalida toda autorización en
+    // vuelo que haya consultado antes de esta revocación.
+    MASTER_INPUT_EPOCH.fetch_add(1, Ordering::SeqCst);
+
+    let master = crate::permiso::recheck_input_master(MASTER_RECHECK_DETAIL).await;
+
+    let mut guard = state.lock().await;
+    let Some(ch) = guard.channel.as_mut() else {
+        return;
+    };
+    let mut cut = false;
+    for session in ch.sessions.values_mut() {
+        match master {
+            InputPermission::Denied => {
+                if session.input_granted == Some(true) {
+                    session.input_granted = Some(false);
+                    cut = true;
+                }
+            }
+            InputPermission::Unavailable => {
+                if session.input_granted == Some(true) {
+                    session.input_granted = None;
+                    cut = true;
+                }
+            }
+            // Nunca se escribe `Some(true)` directo: saltearía la reconciliación con el
+            // par y rompería la invariante `Some(true)`⟹par `Granted`. Sólo se levanta un
+            // `Some(false)` rancio a `None` para que el próximo evento vuelva a autorizar.
+            InputPermission::Allowed => {
+                if session.input_granted == Some(false) {
+                    session.input_granted = None;
+                }
+            }
+        }
+    }
+    if cut {
+        if let Some(injector) = ch.input_injector.as_ref() {
+            injector.sink().request_release_all();
+        }
+    }
+}
+
+/// Espera entre intentos de (re)suscripción a `PermissionChanged`: si el servicio no está
+/// o el bus se cae, se reintenta sin ocupar la CPU.
+const MASTER_WATCH_REINTENTO: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Lanza la tarea que escucha `PermissionChanged` y corta la entrada en vivo al revocarse
+/// el maestro `input`. Resiliente: si el servicio no está o el bus se cae, reintenta con
+/// espera; el canal no depende de esto para arrancar (patrón «dos buses» de
+/// [`crate::permiso`]: la conexión al bus del sistema se abre acá, no al boot).
+fn spawn_master_input_watch(state: Arc<Mutex<State>>) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) = watch_master_input_once(&state).await {
+                debug!(%err, "escucha de PermissionChanged no disponible: se reintenta");
+            }
+            tokio::time::sleep(MASTER_WATCH_REINTENTO).await;
+        }
+    });
+}
+
+/// Una vuelta de la escucha: arma el proxy, se suscribe y procesa señales hasta que el
+/// stream se cierra o falla. Cada `PermissionChanged` del recurso `input` dispara
+/// [`apply_master_input_revocation`]. Reaccionar a señales de otros uids es inocuo: el
+/// re-check es auto-ámbito (nuestro pid/exe), así que a lo sumo reconsulta de más.
+async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String> {
+    let proxy = crate::permiso::connect_permissions_events().await?;
+    let mut stream = proxy
+        .receive_permission_changed()
+        .await
+        .map_err(|e| format!("no se pudo suscribir a PermissionChanged: {e}"))?;
+    while let Some(signal) = stream.next().await {
+        let Ok(args) = signal.args() else {
+            continue;
+        };
+        if args.resource_id() == crate::permiso::INPUT {
+            apply_master_input_revocation(state).await;
+        }
+    }
+    Ok(())
 }
 
 /// Toma un permiso del semáforo de segunda pantalla, o `None` si ya hay un arranque
@@ -5942,9 +6086,14 @@ mod tests {
         assert_eq!(cache_de(&state, "a").await, Some(false));
 
         // Recién ahora el maestro responde que sí.
-        let verdict =
-            commit_input_authorization(&state, "a", 1, crate::permiso::InputPermission::Allowed)
-                .await;
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Allowed,
+            MASTER_INPUT_EPOCH.load(Ordering::SeqCst),
+        )
+        .await;
 
         assert_eq!(
             verdict,
@@ -5969,6 +6118,7 @@ mod tests {
             "a",
             1,
             crate::permiso::InputPermission::Unavailable,
+            MASTER_INPUT_EPOCH.load(Ordering::SeqCst),
         )
         .await;
 
