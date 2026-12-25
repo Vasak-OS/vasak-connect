@@ -1066,17 +1066,23 @@ mod tests {
         // La máscara trae el bit de Left antes de que el press llegue al hilo: la
         // primera iteración no puede soltar nada (no hay botón apretado) y tampoco
         // puede olvidar el bit; al llegar el siguiente evento, ya apretado, se suelta.
+        // También viene el bit de Right, cuyo press nunca llega: ése tiene que seguir
+        // pendiente al final, no limpiarse junto con el de Left.
         let (pedidos, mascara) = correr_inyector(
             vec![evento_boton(PointerButton::Left, true, 0), evento_motion(0)],
             0,
-            button_bit(PointerButton::Left),
+            button_bit(PointerButton::Left) | button_bit(PointerButton::Right),
         );
         assert_eq!(
             pedidos,
             vec![boton(LEFT, true), boton(LEFT, false), Pedido::Motion],
             "la suelta forzada va antes del movimiento, no queda para la salida"
         );
-        assert_eq!(mascara, 0, "el bit se limpia sólo cuando se honró");
+        assert_eq!(
+            mascara,
+            button_bit(PointerButton::Right),
+            "se limpia sólo el bit que se honró; el de un press que no llegó persiste"
+        );
     }
 
     #[test]
