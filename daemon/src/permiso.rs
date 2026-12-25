@@ -42,6 +42,13 @@ pub const CAMERA: &str = "camera";
 /// o revoca «el teléfono puede suspender o bloquear el equipo» por su cuenta.
 pub const POWER: &str = "power";
 
+/// El control de entrada del escritorio (puntero y teclado), tal como lo nombra el
+/// servicio de permisos. Es un recurso aparte: la persona concede o revoca «el
+/// teléfono puede controlar el teclado y el mouse» por su cuenta. Tan sensible
+/// como la energía —inyecta eventos en cualquier ventana—, así que comparte su
+/// trato de permiso por capacidad revocable que falla cerrado.
+pub const INPUT: &str = "input";
+
 /// Cuánto se espera una respuesta.
 ///
 /// Generoso a propósito: si es la primera vez, del otro lado hay una persona
@@ -53,6 +60,40 @@ const ESPERA: Duration = Duration::from_secs(120);
 /// Si se puede encender la cámara del teléfono. Es el permiso de [`CAMERA`].
 pub async fn puede_usar_la_camara(detalle: &str) -> Result<(), String> {
     puede(CAMERA, detalle).await
+}
+
+/// El resultado de consultar el permiso maestro de entrada ([`INPUT`]), con la
+/// distinción que el camino de autorización necesita: una negación **explícita**
+/// de la persona no es lo mismo que no haber podido preguntar (el servicio no
+/// está, no contesta o tarda). Colapsar las dos en un `bool` revocaba para
+/// siempre a un par por un fallo transitorio —un teléfono que manda `Input`
+/// justo al arrancar el daemon quedaba bloqueado sin forma de volver—.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputPermission {
+    /// El servicio concedió: el par puede controlar la entrada.
+    Allowed,
+    /// El servicio **negó** explícitamente: la decisión pega (se persiste como
+    /// revocada por par).
+    Denied,
+    /// No se pudo consultar (servicio ausente, timeout, bus de sistema caído):
+    /// falla cerrado en esta sesión, pero **no** se persiste nada, para que el
+    /// próximo evento vuelva a preguntar.
+    Unavailable,
+}
+
+/// Si el teléfono puede controlar la entrada del escritorio. Es el permiso de
+/// [`INPUT`]. Se consulta una vez por sesión y la respuesta se cachea del lado del
+/// canal: la entrada es un flujo y no puede abrir un diálogo por cada evento.
+///
+/// A diferencia de la cámara y la energía —que colapsan a «falla cerrado» con un
+/// `Result`—, la entrada distingue los **tres** resultados ([`InputPermission`]):
+/// el toggle por par persiste la negación explícita pero no un fallo transitorio.
+pub async fn can_control_input(detail: &str) -> InputPermission {
+    match query_permission(INPUT, detail).await {
+        Ok(true) => InputPermission::Allowed,
+        Ok(false) => InputPermission::Denied,
+        Err(_) => InputPermission::Unavailable,
+    }
 }
 
 /// Si el servicio de permisos concede un `recurso` para esta máquina.
@@ -67,6 +108,18 @@ pub async fn puede_usar_la_camara(detalle: &str) -> Result<(), String> {
 /// decisión guardada: sirve para que la pregunta diga algo, no para poder
 /// hacerla dos veces con distinto texto.
 pub async fn puede(recurso: &str, detalle: &str) -> Result<(), String> {
+    match query_permission(recurso, detalle).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("no se concedió el permiso de {recurso}")),
+        Err(e) => Err(e),
+    }
+}
+
+/// Consulta cruda del servicio de permisos, con la **distinción** que [`puede`]
+/// aplana: `Ok(true)` concedido, `Ok(false)` negado explícitamente, `Err` no se
+/// pudo preguntar (ausente, timeout, respuesta inesperada). El toggle de entrada
+/// la usa por [`can_control_input`] para no confundir un «no» con un fallo.
+async fn query_permission(recurso: &str, detalle: &str) -> Result<bool, String> {
     let connection = zbus::Connection::system()
         .await
         .map_err(|e| format!("no se pudo hablar con el servicio de permisos: {e}"))?;
@@ -85,16 +138,10 @@ pub async fn puede(recurso: &str, detalle: &str) -> Result<(), String> {
         .map_err(|_| format!("el permiso de {recurso} no se contestó a tiempo"))?
         .map_err(|e| format!("no se pudo consultar el permiso de {recurso}: {e}"))?;
 
-    let concedido: bool = respuesta
+    respuesta
         .body()
         .deserialize()
-        .map_err(|e| format!("respuesta inesperada del servicio de permisos: {e}"))?;
-
-    if concedido {
-        Ok(())
-    } else {
-        Err(format!("no se concedió el permiso de {recurso}"))
-    }
+        .map_err(|e| format!("respuesta inesperada del servicio de permisos: {e}"))
 }
 
 #[cfg(test)]
@@ -109,6 +156,16 @@ mod tests {
     fn los_recursos_son_los_que_el_servicio_nombra() {
         assert_eq!(CAMERA, "camera");
         assert_eq!(POWER, "power");
+        assert_eq!(INPUT, "input");
+    }
+
+    /// El permiso de entrada es un recurso propio: si compartiera nombre con otro,
+    /// conceder «energía» concedería también el teclado y el mouse.
+    #[test]
+    fn el_permiso_de_entrada_es_un_recurso_distinto_de_los_demas() {
+        assert_ne!(INPUT, POWER);
+        assert_ne!(INPUT, CAMERA);
+        assert!(!INPUT.is_empty());
     }
 
     /// La espera tiene techo, y no es corto.

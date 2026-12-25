@@ -16,6 +16,46 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+/// Si un par pareado puede controlar la entrada del escritorio (KVM), decidido
+/// **por par** y además del permiso global `input` de vasak-permissions (el
+/// interruptor maestro). Tri-estado, por defecto apagado:
+///
+/// - `Unset`: nunca se resolvió para este par. El primer `Input` dispara el flujo
+///   de autorización (consulta del permiso global) y lo deja en `Granted` o
+///   `Revoked`.
+/// - `Granted`: habilitado explícitamente (o al conceder el global en el primer
+///   contacto).
+/// - `Revoked`: revocado explícitamente. **Pega**: su próximo `Input` ve `Revoked`
+///   y el gate bloquea sin volver a preguntar; sólo `enable_input` lo reactiva.
+///
+/// Se guarda en el registro de pareo, indexado por el `device_id` derivado del
+/// certificado del par (la identidad ya confiable), **nunca** por el `device_id`
+/// que elige el teléfono ni en el archivo de permisos.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerInputAccess {
+    /// Sin resolver: equivale a apagado hasta el primer `Input`.
+    #[default]
+    Unset,
+    /// Habilitado para este par.
+    Granted,
+    /// Revocado para este par; no se vuelve a preguntar hasta reactivarlo.
+    Revoked,
+}
+
+impl PeerInputAccess {
+    /// El nombre estable del estado para la interfaz de D-Bus: `"unset"`,
+    /// `"granted"` o `"revoked"`. Es lo que lee la UI por-dispositivo. Se expone
+    /// como un mapeo puro acá —no incrustado en el método de D-Bus— para que se
+    /// pueda probar sin bus.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PeerInputAccess::Unset => "unset",
+            PeerInputAccess::Granted => "granted",
+            PeerInputAccess::Revoked => "revoked",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KnownDevice {
     pub model: String,
@@ -39,6 +79,12 @@ pub struct KnownDevice {
     /// se guarda sólo la huella pública, nunca un secreto del par.
     #[serde(default)]
     pub fingerprint: String,
+    /// Acceso a la entrada (KVM) por par, tri-estado. Sólo tiene sentido en los
+    /// pares de red (`peers`); las entradas de adb lo arrastran en `Unset` sin
+    /// efecto. `#[serde(default)]`: los registros viejos sin el campo cargan como
+    /// `Unset` (apagado), que es la migración deseada.
+    #[serde(default)]
+    pub input_access: PeerInputAccess,
 }
 
 impl KnownDevice {
@@ -233,6 +279,16 @@ impl Registry {
         self.peers.remove(device_id).is_some()
     }
 
+    /// Repone una entrada de par **tal cual estaba**, para deshacer un cambio que
+    /// no se pudo guardar (ver `unpair_peer_core`). A diferencia de [`pin_peer`],
+    /// que arma una entrada nueva con los campos por omisión y sólo fija modelo y
+    /// huella, acá se restaura todo: `input_access`, `first_seen`, alias y
+    /// favoritos. Reponer con `pin_peer` perdía el toggle de entrada por par (un
+    /// par `Revoked` volvía a `Unset`) y la fecha de primer visto.
+    pub fn restore_peer(&mut self, device_id: &str, peer: KnownDevice) {
+        self.peers.insert(device_id.to_string(), peer);
+    }
+
     /// Todos los pares de red pareados, para la pantalla de ajustes.
     pub fn paired_peers(&self) -> impl Iterator<Item = (&String, &KnownDevice)> {
         self.peers
@@ -246,6 +302,29 @@ impl Registry {
         self.peers
             .get(device_id)
             .filter(|peer| !peer.fingerprint.is_empty())
+    }
+
+    /// El estado de acceso a la entrada (KVM) por par. `Unset` (apagado) para un
+    /// par sin entrada o sin el campo —que es el default de la migración—.
+    pub fn peer_input_access(&self, device_id: &str) -> PeerInputAccess {
+        self.peers
+            .get(device_id)
+            .map(|peer| peer.input_access)
+            .unwrap_or_default()
+    }
+
+    /// Fija el estado de acceso a la entrada por par. Sólo actúa sobre un par
+    /// **pareado** (con huella fijada): el acceso por par no tiene sentido para uno
+    /// que no es de confianza, y nunca se crea una entrada nueva desde acá. Devuelve
+    /// si había un par pareado que configurar.
+    pub fn set_peer_input_access(&mut self, device_id: &str, access: PeerInputAccess) -> bool {
+        match self.peers.get_mut(device_id) {
+            Some(peer) if !peer.fingerprint.is_empty() => {
+                peer.input_access = access;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -395,5 +474,118 @@ mod tests {
         assert_eq!(registry.paired_peers().count(), 1);
         assert!(!registry.forget("dev1"));
         assert!(registry.is_known("SERIAL1"));
+    }
+
+    #[test]
+    fn el_acceso_por_par_hace_ida_y_vuelta_y_el_default_es_apagado() {
+        let mut registry = Registry::default();
+        registry.pin_peer("dev1", "Pixel 8", "AA:BB", "t1");
+        assert_eq!(registry.peer_input_access("dev1"), PeerInputAccess::Unset);
+        assert!(registry.set_peer_input_access("dev1", PeerInputAccess::Granted));
+        assert_eq!(registry.peer_input_access("dev1"), PeerInputAccess::Granted);
+        assert!(registry.set_peer_input_access("dev1", PeerInputAccess::Revoked));
+        assert_eq!(registry.peer_input_access("dev1"), PeerInputAccess::Revoked);
+    }
+
+    #[test]
+    fn el_nombre_del_estado_por_par_es_el_que_lee_la_ui() {
+        assert_eq!(PeerInputAccess::Unset.as_str(), "unset");
+        assert_eq!(PeerInputAccess::Granted.as_str(), "granted");
+        assert_eq!(PeerInputAccess::Revoked.as_str(), "revoked");
+    }
+
+    #[test]
+    fn el_getter_de_un_par_desconocido_da_apagado_sin_error_y_refleja_lo_fijado() {
+        let mut registry = Registry::default();
+        let desconocido = registry.peer_input_access("nadie");
+        assert_eq!(desconocido, PeerInputAccess::Unset);
+        assert_eq!(desconocido.as_str(), "unset");
+        registry.pin_peer("dev1", "Pixel 8", "AA:BB", "t1");
+        registry.set_peer_input_access("dev1", PeerInputAccess::Granted);
+        assert_eq!(registry.peer_input_access("dev1").as_str(), "granted");
+        registry.set_peer_input_access("dev1", PeerInputAccess::Revoked);
+        assert_eq!(registry.peer_input_access("dev1").as_str(), "revoked");
+    }
+
+    #[test]
+    fn el_acceso_por_par_solo_actua_sobre_un_par_pareado() {
+        let mut registry = Registry::default();
+        // Desconocido: no crea entrada.
+        assert!(!registry.set_peer_input_access("fantasma", PeerInputAccess::Granted));
+        assert_eq!(
+            registry.peer_input_access("fantasma"),
+            PeerInputAccess::Unset
+        );
+        assert_eq!(registry.paired_peers().count(), 0);
+        // Huella vacía (no pareado): tampoco.
+        registry.pin_peer("sin-huella", "X", "", "t1");
+        assert!(!registry.set_peer_input_access("sin-huella", PeerInputAccess::Granted));
+        assert_eq!(
+            registry.peer_input_access("sin-huella"),
+            PeerInputAccess::Unset
+        );
+    }
+
+    #[test]
+    fn revocar_un_par_no_toca_el_estado_de_otro() {
+        let mut registry = Registry::default();
+        registry.pin_peer("a", "A", "AA:AA", "t1");
+        registry.pin_peer("b", "B", "BB:BB", "t1");
+        registry.set_peer_input_access("a", PeerInputAccess::Granted);
+        registry.set_peer_input_access("b", PeerInputAccess::Granted);
+
+        registry.set_peer_input_access("a", PeerInputAccess::Revoked);
+        assert_eq!(registry.peer_input_access("a"), PeerInputAccess::Revoked);
+        assert_eq!(registry.peer_input_access("b"), PeerInputAccess::Granted);
+
+        // Y al revés: habilitar uno no habilita al otro.
+        registry.pin_peer("c", "C", "CC:CC", "t1");
+        registry.set_peer_input_access("c", PeerInputAccess::Granted);
+        assert_eq!(registry.peer_input_access("a"), PeerInputAccess::Revoked);
+        assert_eq!(registry.peer_input_access("b"), PeerInputAccess::Granted);
+    }
+
+    #[test]
+    fn el_acceso_por_par_sobrevive_la_serializacion() {
+        let mut registry = Registry::default();
+        registry.pin_peer("a", "A", "AA:AA", "t1");
+        registry.pin_peer("b", "B", "BB:BB", "t1");
+        registry.set_peer_input_access("a", PeerInputAccess::Revoked);
+        registry.set_peer_input_access("b", PeerInputAccess::Granted);
+
+        let text = serde_json::to_string(&registry).unwrap();
+        let back: Registry = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.peer_input_access("a"), PeerInputAccess::Revoked);
+        assert_eq!(back.peer_input_access("b"), PeerInputAccess::Granted);
+    }
+
+    #[test]
+    fn un_registro_viejo_sin_input_access_carga_como_apagado() {
+        // Migración: un connect.json escrito antes del campo no lo trae.
+        let viejo = r#"{"peers":{"dev1":{"model":"Pixel 8","fingerprint":"AA:BB"}}}"#;
+        let registry: Registry = serde_json::from_str(viejo).unwrap();
+        assert_eq!(registry.peer_fingerprint("dev1"), Some("AA:BB"));
+        assert_eq!(registry.peer_input_access("dev1"), PeerInputAccess::Unset);
+
+        let device: KnownDevice =
+            serde_json::from_str(r#"{"model":"x"}"#).expect("KnownDevice sin el campo");
+        assert_eq!(device.input_access, PeerInputAccess::Unset);
+    }
+
+    #[test]
+    fn restaurar_un_par_repone_la_entrada_completa() {
+        let mut registry = Registry::default();
+        registry.pin_peer("dev1", "Teléfono", "AA:BB", "t1");
+        registry.set_peer_input_access("dev1", PeerInputAccess::Revoked);
+        let previous = registry.paired_peer("dev1").cloned().unwrap();
+
+        assert!(registry.unpin_peer("dev1"));
+        assert!(registry.paired_peer("dev1").is_none());
+        registry.restore_peer("dev1", previous);
+
+        let peer = registry.paired_peer("dev1").unwrap();
+        assert_eq!(peer.input_access, PeerInputAccess::Revoked);
+        assert_eq!(peer.first_seen, "t1");
+        assert_eq!(peer.fingerprint, "AA:BB");
     }
 }

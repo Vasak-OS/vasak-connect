@@ -126,6 +126,13 @@ const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
 /// hay otra en curso se descarta en vez de encolarse.
 const MAX_CONCURRENT_POWER_CONTROLS: usize = 1;
 
+/// Cuánto esperar entre dos intentos **fallidos** de crear el inyector de entrada.
+/// El daemon puede arrancar antes que el compositor o antes de que la Puerta 1
+/// habilite el binario, así que un fallo no puede quedar grabado; pero reintentar
+/// la conexión al compositor evento a evento del flujo lo martillaría. Unos
+/// segundos entre intentos equilibran recuperarse pronto sin castigar al compositor.
+const INJECTOR_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
 /// Cuánto se espera a que el par se conecte al puerto de carga de un envío antes
 /// de darlo por fallido. Un par pareado disca apenas recibe el `FileOffer` (como
 /// hace la recepción de este lado), así que es un plazo generoso, no la demora
@@ -199,6 +206,16 @@ pub struct Session {
     /// primer empuje. Deja que la pantalla de ajustes la consulte sin esperar al
     /// próximo evento.
     battery: Option<BatteryStatus>,
+    /// Si el teléfono puede controlar la entrada en **esta** sesión, cacheado tras
+    /// consultar el permiso `input` una sola vez. `None` hasta la primera consulta,
+    /// `Some(true)` concedido, `Some(false)` denegado o no consultable. La entrada
+    /// es un flujo y no puede abrir un diálogo por cada evento, así que la decisión
+    /// se guarda por sesión; cerrar la sesión la olvida y se vuelve a preguntar.
+    input_granted: Option<bool>,
+    /// Si hay una consulta del permiso `input` en vuelo para esta sesión. Evita
+    /// spawnear una tarea —y abrir otro diálogo— por cada evento mientras la
+    /// persona todavía no contestó el primero.
+    input_authorizing: bool,
     outbound: mpsc::UnboundedSender<Outbound>,
 }
 
@@ -224,6 +241,28 @@ pub struct ChannelRuntime {
     /// permiso antes de spawnear la tarea de autorización, y ésta lo sostiene
     /// hasta terminar.
     power_controls: Arc<Semaphore>,
+    /// El inyector de entrada del KVM (puntero virtual de Wayland). Se crea una
+    /// sola vez, la primera vez que un par pareado y con permiso manda un evento:
+    /// hay un solo puntero del sistema, así que lo comparten todas las sesiones.
+    /// `None` hasta ese momento, o si no se pudo crear, o si murió con el
+    /// compositor. Una sesión ya concedida que lo encuentra en `None` dispara una
+    /// recreación con guarda (ver `input_injector_creating`), así que un fallo
+    /// temprano —el daemon puede arrancar antes que el compositor o antes de que la
+    /// Puerta 1 habilite el binario— **no** queda grabado para toda la corrida.
+    input_injector: Option<crate::input_inject::InputInjector>,
+    /// Si hay una creación del inyector en vuelo. Guarda contra spawnear una tarea
+    /// de creación —y abrir otra conexión al compositor— por **cada** evento del
+    /// flujo mientras la anterior todavía no terminó.
+    input_injector_creating: bool,
+    /// Cuándo fue el último intento de creación **fallido**, para frenar los
+    /// reintentos con un backoff de unos segundos en vez de martillar al compositor
+    /// evento a evento. Se **limpia** en cada creación exitosa: un inyector que
+    /// murió después se recrea enseguida, sin arrastrar el backoff de un fallo viejo.
+    input_injector_last_attempt: Option<Instant>,
+    /// La próxima generación a asignarle a un inyector. Incrementa en cada intento
+    /// de creación (reservada bajo el candado), así dos creaciones nunca comparten
+    /// generación y un olvido tardío no puede pisar un inyector nuevo.
+    next_injector_generation: u64,
     /// Cuándo se mostró el último aviso de pareo entrante. Global a propósito: un
     /// par sin parear puede disparar el handshake a repetición y ciclar certs para
     /// reaparecer como sesiones nuevas, así que el throttle no puede ser por par.
@@ -421,6 +460,10 @@ pub async fn run(connection: zbus::Connection, state: Arc<Mutex<State>>) {
             commands: command_tx,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             power_controls: Arc::new(Semaphore::new(MAX_CONCURRENT_POWER_CONTROLS)),
+            input_injector: None,
+            input_injector_creating: false,
+            input_injector_last_attempt: None,
+            next_injector_generation: 0,
             last_pair_prompt: None,
             connection: Some(connection.clone()),
         });
@@ -699,6 +742,8 @@ async fn handle_session<S>(
                 dh_public: Vec::new(),
                 session_id,
                 battery: None,
+                input_granted: None,
+                input_authorizing: false,
                 outbound: out_tx,
             },
         );
@@ -815,7 +860,21 @@ async fn handle_session<S>(
         if let Some(ch) = guard.channel.as_mut() {
             let current = ch.sessions.get(&device_id).map(|s| s.session_id);
             if owns_session_slot(current, session_id) {
+                // Si esta sesión tenía la entrada concedida pudo cerrarse con un
+                // botón apretado (el teléfono se desconectó a mitad de un clic). El
+                // inyector es compartido y su `recv` sólo corta al soltar el canal,
+                // así que hay que pedirle que suelte todo ahora, o el botón queda
+                // trabado en el compositor (arrastre eterno).
+                let release = ch
+                    .sessions
+                    .get(&device_id)
+                    .is_some_and(|s| session_close_should_release(s.input_granted));
                 ch.sessions.remove(&device_id);
+                if release {
+                    if let Some(injector) = ch.input_injector.as_ref() {
+                        injector.sink().request_release_all();
+                    }
+                }
             }
         }
     }
@@ -1096,6 +1155,59 @@ where
             }
             true
         }
+        Message::Input(event) => {
+            // Inyectar entrada (mover el puntero, un clic, scroll) es tan sensible
+            // como la energía —escribe en cualquier ventana—, así que comparte su
+            // puerta: pareo + permiso por capacidad revocable (`input`). Pero la
+            // entrada es un **flujo**: no se puede consultar el permiso —ni abrir un
+            // diálogo— por cada evento. Por eso la decisión se cachea por sesión
+            // ([`Session::input_granted`]) y acá se enruta según ese estado ya
+            // resuelto, sin tocar el servicio de permisos en el camino caliente.
+            match input_gate(state, device_id).await {
+                // Concedido en esta sesión: al inyector, que vive en su propio hilo.
+                // Si no se pudo crear el inyector (sin compositor / filtro de
+                // globales), el evento se descarta sin romper (decisión 2).
+                InputGate::Granted => {
+                    match input_sink(state).await {
+                        // Entró, o se descartó por cola llena: en un flujo de puntero
+                        // perder un delta es inocuo y el inyector sigue vivo. Sólo si
+                        // el hilo del inyector murió (se cayó el compositor y soltó el
+                        // `Receiver`) se olvida ese inyector —sólo si sigue siendo el
+                        // de esta generación— y se intenta recrearlo con guarda, para
+                        // que una sesión ya concedida se recupere sin esperar a
+                        // reconectar el teléfono.
+                        Some((sink, generation)) => {
+                            if !sink.send_event(event).injector_survives() {
+                                forget_dead_injector(state, generation).await;
+                                spawn_injector_recreate(state).await;
+                            }
+                        }
+                        // Concedido pero sin inyector vivo (la creación falló
+                        // temprano o el inyector murió): se intenta recrearlo con
+                        // guarda y backoff —una sola tarea en vuelo, no una por
+                        // evento— y este evento se descarta.
+                        None => spawn_injector_recreate(state).await,
+                    }
+                }
+                // Denegado o no consultable en esta sesión: se descarta en silencio.
+                InputGate::Denied => {}
+                // Sin decidir: se lanza la consulta del permiso en una tarea aparte
+                // (como la energía, para no frenar el bucle de recepción mientras hay
+                // un diálogo abierto) y este evento se descarta —el puntero espera a
+                // que se conceda—. El re-chequeo del pareo va DESPUÉS del permiso.
+                InputGate::Undecided => {
+                    if mark_input_authorizing(state, device_id).await {
+                        tokio::spawn(authorize_and_enable_input(
+                            pure::sanitize_peer_name(&peer.name),
+                            device_id.to_string(),
+                            session_id,
+                            state.clone(),
+                        ));
+                    }
+                }
+            }
+            true
+        }
         Message::FileOffer(offer) => {
             // Sólo de un par pareado, igual que la batería y el portapapeles. La
             // puerta de confianza, el tope de tamaño y el saneo del nombre son
@@ -1254,6 +1366,504 @@ async fn power_control_permit(
     let guard = state.lock().await;
     let semaphore = guard.channel.as_ref()?.power_controls.clone();
     semaphore.try_acquire_owned().ok()
+}
+
+/// Qué hacer con un evento de entrada entrante, según el pareo y el permiso
+/// `input` ya cacheado en la sesión.
+enum InputGate {
+    /// Pareado y permiso concedido en esta sesión: se inyecta.
+    Granted,
+    /// Sin parear, o permiso denegado/no consultable: se descarta en silencio.
+    Denied,
+    /// Pareado pero el permiso todavía no se consultó en esta sesión: hay que
+    /// lanzar la consulta (y descartar este evento mientras tanto).
+    Undecided,
+}
+
+/// Decide la puerta de entrada con las **tres** condiciones, sin tocar estado: el
+/// pareo de la sesión, el permiso global `input` cacheado en la sesión (el
+/// interruptor maestro de vasak-permissions) y el acceso por par persistido en el
+/// registro de pareo. Puro y medible: qa prueba la tabla de verdad sin compositor.
+///
+/// - Sin parear → `Denied`.
+/// - Par `Revoked` → `Denied` **sin volver a preguntar** (pega), cualquiera sea el
+///   cache global.
+/// - Para `Unset`/`Granted`, decide el cache global de la sesión: `Some(true)` →
+///   `Granted`, `Some(false)` → `Denied`, `None` → `Undecided` (hay que consultar).
+///   El flujo de autorización asienta el cache global `Some(true)` **junto con** la
+///   transición del par a `Granted` bajo el mismo candado, así que un cache en
+///   `Some(true)` implica el par `Granted`: no hace falta re-mirar el estado por
+///   par en el camino caliente.
+fn decide_input_gate(
+    paired: bool,
+    global: Option<bool>,
+    peer: crate::registry::PeerInputAccess,
+) -> InputGate {
+    if !paired {
+        return InputGate::Denied;
+    }
+    if matches!(peer, crate::registry::PeerInputAccess::Revoked) {
+        return InputGate::Denied;
+    }
+    match global {
+        Some(true) => InputGate::Granted,
+        Some(false) => InputGate::Denied,
+        None => InputGate::Undecided,
+    }
+}
+
+/// Lee la puerta de entrada de una sesión: pareo + permiso `input` global cacheado
+/// + acceso por par persistido ([`decide_input_gate`]).
+///
+/// No consulta el servicio de permisos —eso lo hace una vez
+/// [`authorize_and_enable_input`]—: acá sólo se mira el estado ya resuelto, que es
+/// el camino caliente de cada evento del flujo. El acceso por par se lee del
+/// registro para que un par revocado bloquee de entrada, sin disparar un diálogo.
+async fn input_gate(state: &Arc<Mutex<State>>, device_id: &str) -> InputGate {
+    let guard = state.lock().await;
+    let Some(ch) = guard.channel.as_ref() else {
+        return InputGate::Denied;
+    };
+    let Some(session) = ch.sessions.get(device_id) else {
+        return InputGate::Denied;
+    };
+    let paired = session.paired;
+    let global = session.input_granted;
+    let peer = guard.registry.peer_input_access(device_id);
+    decide_input_gate(paired, global, peer)
+}
+
+/// El extremo por donde empujarle eventos al inyector de entrada, si existe, con
+/// su **generación**. Clona el extremo bajo el candado y lo devuelve para mandar ya
+/// fuera de él (el envío —no bloqueante— no retiene el estado); la generación
+/// acompaña para que, si el envío falla, se olvide **ese** inyector y no uno nuevo
+/// que otra tarea ya haya recreado.
+async fn input_sink(state: &Arc<Mutex<State>>) -> Option<(crate::input_inject::InjectorSink, u64)> {
+    let guard = state.lock().await;
+    let injector = guard.channel.as_ref()?.input_injector.as_ref()?;
+    Some((injector.sink(), injector.generation()))
+}
+
+/// Marca que arranca una consulta del permiso `input` para esta sesión, si no hay
+/// una en vuelo y sigue sin decidirse. Devuelve `true` si el que llama debe
+/// spawnear la tarea de autorización; `false` si ya hay una (o la sesión se fue),
+/// para no abrir un segundo diálogo por el mismo flujo.
+async fn mark_input_authorizing(state: &Arc<Mutex<State>>, device_id: &str) -> bool {
+    let mut guard = state.lock().await;
+    let Some(session) = guard
+        .channel
+        .as_mut()
+        .and_then(|ch| ch.sessions.get_mut(device_id))
+    else {
+        return false;
+    };
+    if session.input_authorizing || session.input_granted.is_some() {
+        return false;
+    }
+    session.input_authorizing = true;
+    true
+}
+
+/// Guarda la decisión del permiso `input` **en la sesión que la pidió** y baja la
+/// bandera de consulta en vuelo. Escribe sólo si la sesión que hoy ocupa el lugar
+/// del `device_id` es la misma que lanzó la consulta ([`owns_session_slot`]): si
+/// durante el diálogo el par se reconectó y una sesión de reemplazo tomó el lugar
+/// (mismo `device_id`, otro `session_id`), la decisión calculada para la **vieja**
+/// —que puede ser `Some(false)` porque el re-chequeo del pareo la vio irse— no
+/// debe caer sobre la **nueva**, o quedaría denegada sin haberle preguntado nunca.
+/// Si la sesión ya no está, no hay nada que guardar.
+///
+/// `cache` es `None` cuando el permiso no se pudo consultar (fallo transitorio):
+/// la sesión queda **sin decidir** para que el próximo evento vuelva a preguntar,
+/// pero la bandera de consulta en vuelo igual baja. Opera sobre el estado **ya
+/// bloqueado** para asentarse junto con [`persist_peer_input_access`] bajo un
+/// único candado (ver [`commit_input_authorization`]).
+fn settle_input_grant(state: &mut State, device_id: &str, session_id: u64, cache: Option<bool>) {
+    if let Some(session) = state
+        .channel
+        .as_mut()
+        .and_then(|ch| ch.sessions.get_mut(device_id))
+    {
+        if !owns_session_slot(Some(session.session_id), session_id) {
+            return;
+        }
+        session.input_granted = cache;
+        session.input_authorizing = false;
+    }
+}
+
+/// Si se debe intentar crear el inyector ahora: sólo cuando no hay uno vivo, no
+/// hay otra creación en vuelo, y pasó el backoff desde el último intento fallido
+/// (o nunca falló). **No** es un freno permanente: un `None` por fallo temprano o
+/// por muerte del inyector se reintenta apenas vence el backoff. Puro y medible:
+/// qa le pasa los `Instant` sin compositor.
+fn should_try_create_injector(
+    has_injector: bool,
+    creating: bool,
+    last_attempt: Option<Instant>,
+    now: Instant,
+    backoff: Duration,
+) -> bool {
+    !has_injector
+        && !creating
+        && last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= backoff)
+}
+
+/// Si un olvido del inyector corresponde al inyector actual: sólo cuando la
+/// generación del `sink` que falló coincide con la del inyector que hay ahora. Así
+/// dos envíos concurrentes que fallan sobre un `Sender` viejo no pueden pisar un
+/// inyector nuevo que otra tarea ya recreó entre medio. Puro y medible.
+fn injector_generation_matches(current: Option<u64>, failed: u64) -> bool {
+    current == Some(failed)
+}
+
+/// Si el cierre de una sesión debe pedir soltar todos los botones: sólo si tenía la
+/// entrada concedida, porque es la única que pudo dejar un botón apretado en el
+/// inyector compartido. Puro y medible.
+fn session_close_should_release(input_granted: Option<bool>) -> bool {
+    input_granted == Some(true)
+}
+
+/// Olvida el inyector de entrada cuando un envío lo encontró muerto, **sólo si
+/// sigue siendo el de la generación que falló** ([`injector_generation_matches`]):
+/// si otra tarea ya recreó uno nuevo entre medio, no se lo pisa. El próximo evento
+/// de una sesión concedida lo volverá a crear con guarda. Si el canal ya no está,
+/// no hay nada que limpiar.
+async fn forget_dead_injector(state: &Arc<Mutex<State>>, failed_generation: u64) {
+    let mut guard = state.lock().await;
+    if let Some(ch) = guard.channel.as_mut() {
+        let current = ch.input_injector.as_ref().map(|i| i.generation());
+        if injector_generation_matches(current, failed_generation) {
+            ch.input_injector = None;
+        }
+    }
+}
+
+/// Reserva una creación del inyector si corresponde ([`should_try_create_injector`]).
+///
+/// Bajo el candado: si hay que crear, pone la guarda `input_injector_creating` (para
+/// que no se spawne otra tarea de creación por cada evento del flujo) y **reserva
+/// una generación** incrementando el contador, de modo que dos creaciones nunca la
+/// compartan. Devuelve `Some(generación)` si el que llama debe crear; `None` si ya
+/// hay uno, ya hay una creación en vuelo, el backoff no venció, o no hay canal.
+async fn claim_injector_creation(state: &Arc<Mutex<State>>) -> Option<u64> {
+    let mut guard = state.lock().await;
+    let ch = guard.channel.as_mut()?;
+    if !should_try_create_injector(
+        ch.input_injector.is_some(),
+        ch.input_injector_creating,
+        ch.input_injector_last_attempt,
+        Instant::now(),
+        INJECTOR_RETRY_BACKOFF,
+    ) {
+        return None;
+    }
+    ch.input_injector_creating = true;
+    let generation = ch.next_injector_generation;
+    ch.next_injector_generation = ch.next_injector_generation.wrapping_add(1);
+    Some(generation)
+}
+
+/// Guarda el resultado de una creación reservada con [`claim_injector_creation`] y
+/// baja la guarda. En éxito, olvida el último fallo (para que una muerte posterior
+/// se recupere sin backoff); en fallo, anota el instante para frenar el próximo
+/// reintento. Si otra tarea ya dejó un inyector vivo mientras tanto, no lo pisa.
+async fn finish_injector_creation(
+    state: &Arc<Mutex<State>>,
+    created: Result<Result<crate::input_inject::InputInjector, String>, tokio::task::JoinError>,
+) {
+    let mut guard = state.lock().await;
+    let Some(ch) = guard.channel.as_mut() else {
+        return;
+    };
+    ch.input_injector_creating = false;
+    // Otra tarea pudo haberlo creado mientras tanto: no se pisa el que ya está.
+    if ch.input_injector.is_some() {
+        return;
+    }
+    match created {
+        Ok(Ok(injector)) => {
+            info!(
+                generation = injector.generation(),
+                "inyector de entrada del KVM listo"
+            );
+            ch.input_injector = Some(injector);
+            ch.input_injector_last_attempt = None;
+        }
+        Ok(Err(err)) => {
+            warn!(%err, "no se pudo crear el inyector de entrada: se descarta la entrada");
+            ch.input_injector_last_attempt = Some(Instant::now());
+        }
+        Err(err) => {
+            warn!(%err, "el hilo de creación del inyector de entrada se cayó");
+            ch.input_injector_last_attempt = Some(Instant::now());
+        }
+    }
+}
+
+/// Crea el inyector para una generación ya reservada: conecta al compositor en
+/// `spawn_blocking` (bloqueante) para no frenar el runtime, y guarda el resultado.
+async fn create_injector(state: &Arc<Mutex<State>>, generation: u64) {
+    let created =
+        tokio::task::spawn_blocking(move || crate::input_inject::InputInjector::spawn(generation))
+            .await;
+    finish_injector_creation(state, created).await;
+}
+
+/// Asegura que el inyector de entrada exista, creándolo cuando haga falta, y
+/// **esperando** a que termine. Para el camino que ya corre en su propia tarea
+/// ([`authorize_and_enable_input`]). Si no corresponde crear, no hace nada.
+async fn ensure_input_injector(state: &Arc<Mutex<State>>) {
+    if let Some(generation) = claim_injector_creation(state).await {
+        create_injector(state, generation).await;
+    }
+}
+
+/// Dispara una recreación del inyector **sin esperarla**, con guarda: reserva la
+/// creación (una sola en vuelo) y la corre en una tarea aparte, para que una sesión
+/// ya concedida se recupere de un inyector muerto sin bloquear el bucle de
+/// recepción ni spawnear una tarea por cada evento del flujo.
+async fn spawn_injector_recreate(state: &Arc<Mutex<State>>) {
+    if let Some(generation) = claim_injector_creation(state).await {
+        let state = state.clone();
+        tokio::spawn(async move { create_injector(&state, generation).await });
+    }
+}
+
+/// Consulta el permiso maestro de entrada y asienta la decisión —cache de la
+/// sesión y estado por par— en **una sola sección crítica**
+/// ([`commit_input_authorization`]), y recién después abre o cierra la conexión al
+/// compositor según el resultado.
+///
+/// Corre en su propia tarea (la spawnea el brazo de `Input`) para no frenar el
+/// bucle de recepción mientras el permiso se resuelve —puede haber un diálogo
+/// abierto—. **Falla cerrado**: permiso denegado o par que dejó de estar pareado
+/// → se descarta la entrada. El permiso maestro distingue **tres** resultados
+/// ([`crate::permiso::InputPermission`]): concedido, negado-explícito (persiste,
+/// pega) y no-disponible (un fallo transitorio **no** revoca para siempre; el
+/// próximo evento vuelve a consultar).
+async fn authorize_and_enable_input(
+    detail: String,
+    device_id: String,
+    session_id: u64,
+    state: Arc<Mutex<State>>,
+) {
+    // El diálogo puede estar abierto un buen rato: la consulta va **fuera** del
+    // candado. La reconciliación con el estado por par —que una `RevokeInput`
+    // pudo cambiar mientras tanto— y la escritura van adentro, bajo un único
+    // candado, en [`commit_input_authorization`].
+    let master = crate::permiso::can_control_input(&detail).await;
+    match commit_input_authorization(&state, &device_id, session_id, master).await {
+        // Concedido y par aún habilitado: recién ahora se abre la conexión al
+        // compositor (el cache ya quedó en `Some(true)` junto con el par en
+        // `Granted`, atómicamente).
+        Some(true) => ensure_input_injector(&state).await,
+        // Denegado o par revocado/no pareado: se cierra la puerta. Si quedó algún
+        // botón apretado de antes, que se suelte (inocuo si no hay ninguno).
+        Some(false) => {
+            debug!(%device_id, "entrada: permiso denegado o par revocado/no pareado: no se habilita");
+            request_injector_release_all(&state).await;
+        }
+        // Permiso no disponible (servicio caído/timeout) o sesión reemplazada: no
+        // se persistió nada y el cache quedó sin decidir. No se toca el inyector
+        // compartido; el próximo evento vuelve a consultar.
+        None => {
+            debug!(%device_id, "entrada: permiso no disponible o sesión reemplazada: se reintenta en el próximo evento");
+        }
+    }
+}
+
+/// Lo que [`commit_input_authorization`] debe asentar tras consultar el permiso
+/// maestro, ya reconciliado con el estado por par releído bajo el candado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputAuthorization {
+    /// El cache global de la sesión (`Session::input_granted`) a escribir.
+    /// `Some(true)` concede, `Some(false)` deniega, `None` deja la sesión **sin
+    /// decidir** para que el próximo evento vuelva a consultar (fallo transitorio).
+    cache: Option<bool>,
+    /// La transición a persistir en el estado por par del registro, o `None` para
+    /// **no tocarlo** (un par ya `Revoked` no se resucita; un fallo transitorio no
+    /// persiste).
+    persist: Option<crate::registry::PeerInputAccess>,
+}
+
+/// Reconcilia el resultado del permiso maestro con el estado por par **releído
+/// bajo el candado** y el pareo de la sesión, para decidir qué asentar. Puro y
+/// medible: qa prueba la tabla sin bus ni compositor.
+///
+/// El orden importa:
+/// 1. Par ya `Revoked` (una `RevokeInput` entró durante el diálogo): gana la
+///    revocación —cache `Some(false)` y **no** se pisa el par—, así «revoke pega»
+///    se sostiene aunque la persona termine aceptando el diálogo.
+/// 2. Maestro **negado**: `Revoked` (pega), aun si el par ya no está pareado —en
+///    ese caso `set_peer_input_access` lo ignora, pero la intención es revocar—.
+/// 3. Par ya no pareado (se fue o hubo reemplazo): falla cerrado y **no** persiste;
+///    el próximo `Input` vuelve a consultar.
+/// 4. Maestro **concedido**: `Granted` junto con cache `Some(true)` —la invariante
+///    que `decide_input_gate` documenta: `Some(true)` implica `Granted`—.
+/// 5. Maestro **no disponible**: cache `None` (reintenta) y **no** persiste; un
+///    fallo transitorio no deja al par `Revoked` para siempre.
+fn resolve_input_authorization(
+    master: crate::permiso::InputPermission,
+    still_paired: bool,
+    current_peer: crate::registry::PeerInputAccess,
+) -> InputAuthorization {
+    use crate::permiso::InputPermission;
+    use crate::registry::PeerInputAccess;
+    if matches!(current_peer, PeerInputAccess::Revoked) {
+        return InputAuthorization {
+            cache: Some(false),
+            persist: None,
+        };
+    }
+    if matches!(master, InputPermission::Denied) {
+        return InputAuthorization {
+            cache: Some(false),
+            persist: Some(PeerInputAccess::Revoked),
+        };
+    }
+    if !still_paired {
+        return InputAuthorization {
+            cache: Some(false),
+            persist: None,
+        };
+    }
+    match master {
+        InputPermission::Allowed => InputAuthorization {
+            cache: Some(true),
+            persist: Some(PeerInputAccess::Granted),
+        },
+        InputPermission::Unavailable => InputAuthorization {
+            cache: None,
+            persist: None,
+        },
+        // `Denied` ya se resolvió arriba.
+        InputPermission::Denied => InputAuthorization {
+            cache: Some(false),
+            persist: Some(PeerInputAccess::Revoked),
+        },
+    }
+}
+
+/// Asienta la decisión del permiso maestro en **una sola adquisición del
+/// candado**: comprueba que la sesión siga ocupando la ranura, **relee** el estado
+/// por par (que una `RevokeInput` pudo cambiar durante el diálogo), reconcilia con
+/// [`resolve_input_authorization`] y escribe el cache de la sesión **y** la
+/// transición del par juntos, sin soltar el candado entre medio.
+///
+/// Fusionar las dos escrituras cierra la carrera que rompía «revoke pega»: antes
+/// `settle` y `persist` iban en candados distintos, así que una aceptación del
+/// diálogo podía pisar una revocación que había entrado en el medio. Ahora la
+/// invariante de [`decide_input_gate`] (`Some(true)` implica `Granted`, asentados
+/// bajo el mismo candado) vale de verdad.
+///
+/// Si la auto-transición deja el estado por par en un valor **distinto** al que
+/// tenía (p. ej. `Unset`→`Granted` al conceder el maestro en el primer contacto,
+/// o `Unset`→`Revoked` al negarlo), emite `peers_changed` —igual que
+/// `revoke_input`/`enable_input`— para que el panel repinte el toggle sin sondear.
+/// La señal va **después de soltar el candado**, como el resto de los emisores.
+///
+/// Devuelve qué hacer con el inyector: `Some(true)` abrirlo, `Some(false)`
+/// soltar los botones, `None` no tocarlo (fallo transitorio o sesión reemplazada).
+async fn commit_input_authorization(
+    state: &Arc<Mutex<State>>,
+    device_id: &str,
+    session_id: u64,
+    master: crate::permiso::InputPermission,
+) -> Option<bool> {
+    let mut guard = state.lock().await;
+    // ¿Sigue esta sesión ocupando la ranura del par? Si un reemplazo la tomó
+    // (mismo `device_id`, otro `session_id`) o la sesión se fue, no se toca nada:
+    // su estado es de la sesión nueva, no de la que lanzó esta consulta.
+    let owns = guard
+        .channel
+        .as_ref()
+        .and_then(|ch| ch.sessions.get(device_id))
+        .is_some_and(|session| owns_session_slot(Some(session.session_id), session_id));
+    if !owns {
+        return None;
+    }
+    let still_paired = guard
+        .channel
+        .as_ref()
+        .and_then(|ch| ch.sessions.get(device_id))
+        .is_some_and(|session| session.paired);
+    // Releído bajo ESTE candado: una `RevokeInput` que entró durante el diálogo ya
+    // dejó el par en `Revoked`, y esa revocación debe ganar.
+    let current_peer = guard.registry.peer_input_access(device_id);
+    let auth = resolve_input_authorization(master, still_paired, current_peer);
+    // Las dos escrituras, juntas, bajo el mismo candado.
+    settle_input_grant(&mut guard, device_id, session_id, auth.cache);
+    let peer_changed = persist_peer_input_access(&mut guard, device_id, session_id, auth.persist);
+    // Si el estado por par cambió de verdad, el panel tiene que repintar el toggle.
+    // La conexión guardada (la puso `run`; `None` en pruebas) se clona **bajo el
+    // candado** y la señal se emite **después de soltarlo**, para no sostenerlo
+    // durante la emisión, como el resto de los emisores del canal.
+    let connection = peer_changed
+        .then(|| guard.channel.as_ref().and_then(|ch| ch.connection.clone()))
+        .flatten();
+    drop(guard);
+    if let Some(connection) = connection {
+        emit_peer_changed(&connection).await;
+    }
+    auth.cache
+}
+
+/// Persiste la transición del estado por par en el registro de pareo, bajo la
+/// misma guarda de propiedad de ranura que [`settle_input_grant`]: sólo si la
+/// sesión que hoy ocupa el `device_id` es la que lanzó la consulta
+/// ([`owns_session_slot`]). Así una decisión calculada para una sesión vieja no
+/// pisa la de reemplazo. `None` no persiste nada. Opera sobre el estado **ya
+/// bloqueado** para asentarse junto con [`settle_input_grant`] bajo un único
+/// candado (ver [`commit_input_authorization`]). Es best-effort
+/// ([`crate::registry::Registry::save_or_log`]): un fallo de disco se recupera
+/// solo —al reiniciar, un par sin asentar vuelve a consultar y uno revocado por
+/// maestro denegado se revoca de nuevo—; la revocación explícita por la persona va
+/// por [`revoke_input`], que sí falla si no se guarda.
+///
+/// Devuelve si el estado por par **cambió de verdad** (un valor distinto al que ya
+/// tenía), para que [`commit_input_authorization`] emita `peers_changed` sólo ante
+/// un cambio efectivo —reescribir el mismo estado no repinta nada—.
+fn persist_peer_input_access(
+    state: &mut State,
+    device_id: &str,
+    session_id: u64,
+    access: Option<crate::registry::PeerInputAccess>,
+) -> bool {
+    let Some(access) = access else {
+        return false;
+    };
+    let owns = state
+        .channel
+        .as_ref()
+        .and_then(|ch| ch.sessions.get(device_id))
+        .is_some_and(|session| owns_session_slot(Some(session.session_id), session_id));
+    if !owns {
+        return false;
+    }
+    // El valor previo, bajo el mismo candado, para distinguir un cambio efectivo
+    // (p. ej. `Unset`→`Granted`) de reescribir el mismo estado.
+    let previous = state.registry.peer_input_access(device_id);
+    if state.registry.set_peer_input_access(device_id, access) {
+        state.registry.save_or_log();
+        return previous != access;
+    }
+    false
+}
+
+/// Le pide al inyector de entrada, si hay uno, que suelte todos los botones
+/// apretados. Se usa al cerrar la puerta de entrada (denegar el permiso) o al
+/// desparear: un botón que el par dejó apretado no debe quedar trabado en el
+/// compositor. Si no hay inyector no hay botones que soltar.
+async fn request_injector_release_all(state: &Arc<Mutex<State>>) {
+    let guard = state.lock().await;
+    if let Some(injector) = guard
+        .channel
+        .as_ref()
+        .and_then(|ch| ch.input_injector.as_ref())
+    {
+        injector.sink().request_release_all();
+    }
 }
 
 /// Recibe un archivo ofrecido por un par pareado: lo baja, emite la señal de
@@ -2315,29 +2925,130 @@ async fn unpair_peer_core(state: &Arc<Mutex<State>>, device_id: &str) -> Result<
     guard.registry.unpin_peer(device_id);
     if let Err(err) = guard.registry.save() {
         // No se guardó: el desapareo no es durable, así que se restaura el par en
-        // memoria para que el estado vivo y el disco digan lo mismo, y se avisa
-        // para poder reintentar.
-        guard.registry.pin_peer(
-            device_id,
-            &previous.model,
-            &previous.fingerprint,
-            &crate::now_iso8601(),
-        );
+        // memoria **completo** —no sólo modelo y huella— para que el estado vivo y
+        // el disco digan lo mismo, y se avisa para poder reintentar. Reponer con
+        // `pin_peer` perdía `input_access` (un par revocado volvía a `Unset`, un
+        // «revoke pega» que ya no pegaba) y `first_seen`.
+        guard.registry.restore_peer(device_id, previous);
         return Err(format!("no se pudo guardar el desapareo: {err}"));
     }
     if let Some(ch) = guard.channel.as_mut() {
         ch.send_to(device_id, Message::Unpair);
         ch.shutdown(device_id);
+        // Si la sesión tenía la entrada concedida pudo quedar con un botón apretado:
+        // al desparear hay que soltarlo ya, sin esperar a que el cierre encolado se
+        // procese. El inyector es compartido, así que se le pide la suelta directo.
+        let release = ch
+            .sessions
+            .get(device_id)
+            .is_some_and(|s| session_close_should_release(s.input_granted));
         if let Some(session) = ch.sessions.get_mut(device_id) {
             session.paired = false;
+        }
+        if release {
+            if let Some(injector) = ch.input_injector.as_ref() {
+                injector.sink().request_release_all();
+            }
         }
     }
     Ok(true)
 }
 
+/// Revoca el acceso a la entrada (KVM) de un par **desde la persona local**:
+/// persiste el estado por par en `Revoked` y, si está conectado, suelta cualquier
+/// botón que hubiera dejado apretado. `Revoked` **pega**: el próximo `Input` del
+/// par ve el estado y el gate bloquea sin volver a preguntar; sólo [`enable_input`]
+/// lo reactiva.
+///
+/// Devuelve `Err` si el cambio **no se pudo guardar** (como el desapareo): revocar
+/// es un cambio de control, y reportarlo como hecho cuando no llegó al disco deja
+/// volver el acceso viejo al reiniciar. `Ok(false)` significa que no había un par
+/// pareado con ese id que revocar.
+pub async fn revoke_input(state: &Arc<Mutex<State>>, device_id: &str) -> Result<bool, String> {
+    let changed = set_peer_input_access_persisted(
+        state,
+        device_id,
+        crate::registry::PeerInputAccess::Revoked,
+    )
+    .await?;
+    if changed {
+        // Soltar los botones que ese par pudo dejar apretados —el inyector es
+        // compartido, así que se le pide la suelta directo (soltar de más es
+        // inocuo)— y cortar el cache global de la sesión viva, para que el camino
+        // caliente deje de inyectar sin esperar a releer el registro.
+        let mut guard = state.lock().await;
+        if let Some(ch) = guard.channel.as_mut() {
+            if let Some(session) = ch.sessions.get_mut(device_id) {
+                session.input_granted = Some(false);
+            }
+            if let Some(injector) = ch.input_injector.as_ref() {
+                injector.sink().request_release_all();
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Habilita explícitamente el acceso a la entrada (KVM) de un par **desde la
+/// persona local**: persiste el estado por par en `Granted` y, si hay sesión viva,
+/// limpia el cache global para que el próximo `Input` vuelva a consultar el permiso
+/// maestro (que sigue decidiendo; habilitar un par no saltea el global). Es la
+/// superficie para re-habilitar un par revocado.
+///
+/// Devuelve `Err` si no se pudo guardar; `Ok(false)` si no había un par pareado con
+/// ese id.
+pub async fn enable_input(state: &Arc<Mutex<State>>, device_id: &str) -> Result<bool, String> {
+    let changed = set_peer_input_access_persisted(
+        state,
+        device_id,
+        crate::registry::PeerInputAccess::Granted,
+    )
+    .await?;
+    if changed {
+        // Limpiar el cache global de la sesión viva: tras una revocación quedó en
+        // `Some(false)`, y sin resetearlo el gate seguiría denegando aun con el par
+        // en `Granted`. En `None`, el próximo `Input` dispara el flujo de
+        // autorización, que reconsulta el permiso maestro.
+        let mut guard = state.lock().await;
+        if let Some(session) = guard
+            .channel
+            .as_mut()
+            .and_then(|ch| ch.sessions.get_mut(device_id))
+        {
+            session.input_granted = None;
+            session.input_authorizing = false;
+        }
+    }
+    Ok(changed)
+}
+
+/// Fija y persiste el estado de acceso a la entrada por par, con restauración si no
+/// se pudo guardar (como el desapareo): sólo actúa sobre un par pareado, y si el
+/// `save` falla restaura el valor previo en memoria para que el estado vivo y el
+/// disco digan lo mismo. `Ok(false)` si no había un par pareado con ese id.
+async fn set_peer_input_access_persisted(
+    state: &Arc<Mutex<State>>,
+    device_id: &str,
+    access: crate::registry::PeerInputAccess,
+) -> Result<bool, String> {
+    let mut guard = state.lock().await;
+    let previous = guard.registry.peer_input_access(device_id);
+    if !guard.registry.set_peer_input_access(device_id, access) {
+        return Ok(false);
+    }
+    if let Err(err) = guard.registry.save() {
+        guard.registry.set_peer_input_access(device_id, previous);
+        return Err(format!(
+            "no se pudo guardar el acceso a la entrada del par: {err}"
+        ));
+    }
+    Ok(true)
+}
+
 /// Emite la señal de que cambió el conjunto de pares (descubierto, conectado o
-/// pareado). Un solo evento que el panel usa para repintar la lista.
-async fn emit_peer_changed(connection: &zbus::Connection) {
+/// pareado). Un solo evento que el panel usa para repintar la lista —también tras
+/// cambiar el toggle de entrada por par, para que la fila repinte su estado—.
+pub async fn emit_peer_changed(connection: &zbus::Connection) {
     let Ok(emitter) =
         zbus::object_server::SignalEmitter::new(connection, vasak_connect_protocol::SERVICE_PATH)
     else {
@@ -2726,6 +3437,8 @@ mod tests {
             dh_public: Vec::new(),
             session_id,
             battery: None,
+            input_granted: None,
+            input_authorizing: false,
             outbound,
         };
         (session, rx)
@@ -2749,6 +3462,10 @@ mod tests {
             commands,
             file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
             power_controls: Arc::new(Semaphore::new(MAX_CONCURRENT_POWER_CONTROLS)),
+            input_injector: None,
+            input_injector_creating: false,
+            input_injector_last_attempt: None,
+            next_injector_generation: 0,
             last_pair_prompt: None,
             connection: None,
         }
@@ -3596,6 +4313,794 @@ mod tests {
 
         assert!(res.is_err(), "el flush roto debe ser error: {res:?}");
         assert!(rx.try_recv().is_err(), "no se anuncia un 100% falso");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Puerta de entrada del KVM ────────────────────────────────────────────
+    //
+    // El brazo `Message::Input` de `handle_message` pide una conexión de D-Bus, que
+    // acá no hay; pero toda su decisión pasa por estos tres auxiliares sobre el
+    // estado de la sesión, que sí se prueban: qué ruta toma un evento y quién puede
+    // lanzar la consulta del permiso.
+
+    async fn state_with_input(
+        paired: bool,
+        granted: Option<bool>,
+    ) -> (Arc<Mutex<State>>, mpsc::UnboundedReceiver<Outbound>) {
+        let (state, rx) = state_with_session(paired).await;
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("par")
+            .unwrap()
+            .input_granted = granted;
+        (state, rx)
+    }
+
+    #[tokio::test]
+    async fn un_par_sin_parear_nunca_pasa_la_puerta_de_entrada() {
+        // Ni siquiera con un permiso que (por error) figure concedido.
+        for granted in [None, Some(false), Some(true)] {
+            let (state, _rx) = state_with_input(false, granted).await;
+            assert!(
+                matches!(input_gate(&state, "par").await, InputGate::Denied),
+                "sin parear debe descartarse (granted={granted:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn una_sesion_inexistente_no_pasa_la_puerta_de_entrada() {
+        let (state, _rx) = state_with_input(true, Some(true)).await;
+        assert!(matches!(
+            input_gate(&state, "otro").await,
+            InputGate::Denied
+        ));
+    }
+
+    #[tokio::test]
+    async fn un_par_pareado_sin_permiso_input_no_llega_al_inyector() {
+        let (state, _rx) = state_with_input(true, Some(false)).await;
+        assert!(matches!(input_gate(&state, "par").await, InputGate::Denied));
+    }
+
+    #[tokio::test]
+    async fn un_par_pareado_con_permiso_concedido_pasa_la_puerta() {
+        let (state, _rx) = state_with_input(true, Some(true)).await;
+        assert!(matches!(
+            input_gate(&state, "par").await,
+            InputGate::Granted
+        ));
+    }
+
+    #[tokio::test]
+    async fn un_par_pareado_sin_decidir_dispara_la_consulta_y_no_inyecta() {
+        let (state, _rx) = state_with_input(true, None).await;
+        assert!(matches!(
+            input_gate(&state, "par").await,
+            InputGate::Undecided
+        ));
+    }
+
+    #[tokio::test]
+    async fn desparear_despues_de_conceder_corta_la_entrada() {
+        let (state, _rx) = state_with_input(true, Some(true)).await;
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("par")
+            .unwrap()
+            .paired = false;
+        assert!(matches!(input_gate(&state, "par").await, InputGate::Denied));
+    }
+
+    #[tokio::test]
+    async fn la_consulta_del_permiso_se_lanza_una_sola_vez_por_sesion() {
+        let (state, _rx) = state_with_input(true, None).await;
+        assert!(
+            mark_input_authorizing(&state, "par").await,
+            "el primer evento lanza la consulta"
+        );
+        assert!(
+            !mark_input_authorizing(&state, "par").await,
+            "con una consulta en vuelo, los eventos siguientes no abren otro diálogo"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_se_consulta_de_nuevo_un_permiso_ya_decidido() {
+        for granted in [true, false] {
+            let (state, _rx) = state_with_input(true, Some(granted)).await;
+            assert!(
+                !mark_input_authorizing(&state, "par").await,
+                "la decisión (granted={granted}) se cachea: no se vuelve a preguntar"
+            );
+        }
+        let (state, _rx) = state_with_input(true, None).await;
+        assert!(!mark_input_authorizing(&state, "fantasma").await);
+    }
+
+    #[tokio::test]
+    async fn resolver_la_consulta_guarda_la_decision_y_baja_la_bandera() {
+        let (state, _rx) = state_with_input(true, None).await;
+        assert!(mark_input_authorizing(&state, "par").await);
+
+        settle_input_grant(&mut *state.lock().await, "par", 1, Some(false));
+        {
+            let guard = state.lock().await;
+            let s = &guard.channel.as_ref().unwrap().sessions["par"];
+            assert_eq!(s.input_granted, Some(false));
+            assert!(!s.input_authorizing);
+        }
+        assert!(matches!(input_gate(&state, "par").await, InputGate::Denied));
+
+        settle_input_grant(&mut *state.lock().await, "par", 1, Some(true));
+        assert!(matches!(
+            input_gate(&state, "par").await,
+            InputGate::Granted
+        ));
+        // Una sesión que ya se fue no revienta al resolver.
+        settle_input_grant(&mut *state.lock().await, "fantasma", 1, Some(true));
+    }
+
+    #[tokio::test]
+    async fn sin_inyector_no_hay_a_donde_mandar_la_entrada() {
+        let (state, _rx) = state_with_input(true, Some(true)).await;
+        assert!(input_sink(&state).await.is_none());
+    }
+
+    #[test]
+    fn solo_se_intenta_crear_el_inyector_si_no_hay_uno_ni_una_creacion_en_vuelo() {
+        let now = Instant::now();
+        let backoff = Duration::from_secs(5);
+        // Sin inyector, sin creación en vuelo y sin fallo previo: se intenta.
+        assert!(should_try_create_injector(false, false, None, now, backoff));
+        // Ya hay inyector: no.
+        assert!(!should_try_create_injector(true, false, None, now, backoff));
+        // Hay una creación en vuelo: no (no se spawnea otra por cada evento).
+        assert!(!should_try_create_injector(false, true, None, now, backoff));
+    }
+
+    #[test]
+    fn el_backoff_frena_el_reintento_pero_no_para_siempre() {
+        let now = Instant::now();
+        let backoff = Duration::from_secs(5);
+        // Un fallo recién ocurrido frena el reintento inmediato…
+        assert!(!should_try_create_injector(
+            false,
+            false,
+            Some(now),
+            now,
+            backoff
+        ));
+        // …pero pasado el backoff se vuelve a intentar (no es permanente).
+        assert!(should_try_create_injector(
+            false,
+            false,
+            Some(now - Duration::from_secs(6)),
+            now,
+            backoff
+        ));
+    }
+
+    #[test]
+    fn solo_se_olvida_el_inyector_de_la_generacion_que_fallo() {
+        // El fallo es del inyector actual: se olvida.
+        assert!(injector_generation_matches(Some(7), 7));
+        // Otra tarea ya recreó uno nuevo (otra generación): no se lo pisa.
+        assert!(!injector_generation_matches(Some(8), 7));
+        // Ya no hay inyector: nada que olvidar.
+        assert!(!injector_generation_matches(None, 7));
+    }
+
+    #[test]
+    fn solo_suelta_al_cerrar_si_la_sesion_tenia_la_entrada_concedida() {
+        assert!(session_close_should_release(Some(true)));
+        assert!(!session_close_should_release(Some(false)));
+        assert!(!session_close_should_release(None));
+    }
+
+    #[tokio::test]
+    async fn la_decision_de_una_sesion_vieja_no_pisa_a_la_sesion_nueva() {
+        let (state, _rx) = state_with_input(true, None).await;
+        assert!(mark_input_authorizing(&state, "par").await);
+        // El diálogo lo lanzó otra sesión (id 999) que ya fue reemplazada por la
+        // actual (id 1): su Some(false) no puede caer sobre la nueva.
+        settle_input_grant(&mut *state.lock().await, "par", 999, Some(false));
+        {
+            let guard = state.lock().await;
+            let s = &guard.channel.as_ref().unwrap().sessions["par"];
+            assert_eq!(s.input_granted, None, "la sesión nueva sigue sin decidir");
+            assert!(s.input_authorizing, "y su consulta en vuelo no se toca");
+        }
+        // La dueña legítima sí escribe.
+        settle_input_grant(&mut *state.lock().await, "par", 1, Some(true));
+        assert!(matches!(
+            input_gate(&state, "par").await,
+            InputGate::Granted
+        ));
+    }
+
+    // ── Toggle de entrada por par (opción c: maestro + interruptor por par) ──
+
+    #[test]
+    fn la_tabla_del_gate_exige_pareo_global_concedido_y_par_no_revocado() {
+        use crate::registry::PeerInputAccess::{Granted, Revoked, Unset};
+        // Las tres condiciones juntas: pareado, global Some(true), par habilitado.
+        assert!(matches!(
+            decide_input_gate(true, Some(true), Granted),
+            InputGate::Granted
+        ));
+        // Sin parear: nunca, aunque lo demás diga que sí.
+        for global in [None, Some(false), Some(true)] {
+            for peer in [Unset, Granted, Revoked] {
+                assert!(
+                    matches!(decide_input_gate(false, global, peer), InputGate::Denied),
+                    "sin parear debe denegar (global={global:?}, peer={peer:?})"
+                );
+            }
+        }
+        // El cache global decide para un par no revocado.
+        for peer in [Unset, Granted] {
+            assert!(matches!(
+                decide_input_gate(true, Some(false), peer),
+                InputGate::Denied
+            ));
+            assert!(matches!(
+                decide_input_gate(true, None, peer),
+                InputGate::Undecided
+            ));
+        }
+    }
+
+    #[test]
+    fn un_par_revocado_queda_bloqueado_aunque_el_global_siga_concedido() {
+        use crate::registry::PeerInputAccess::Revoked;
+        // `Revoked` pega: ni con el global concedido ni sin decidir (no re-pregunta).
+        for global in [Some(true), Some(false), None] {
+            assert!(
+                matches!(decide_input_gate(true, global, Revoked), InputGate::Denied),
+                "un par revocado no inyecta ni se re-consulta (global={global:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn un_par_nuevo_sin_resolver_no_inyecta_hasta_pasar_a_granted() {
+        use crate::registry::PeerInputAccess::{Granted, Unset};
+        // Default apagado: `Unset` sin decisión global no es `Granted`…
+        assert_eq!(crate::registry::PeerInputAccess::default(), Unset);
+        assert!(!matches!(
+            decide_input_gate(true, None, Unset),
+            InputGate::Granted
+        ));
+        // …y sólo la concesión explícita (global + par) abre la puerta.
+        assert!(matches!(
+            decide_input_gate(true, Some(true), Granted),
+            InputGate::Granted
+        ));
+    }
+
+    #[test]
+    fn la_transicion_por_par_concede_solo_con_global_y_pareo_y_revoca_al_denegar() {
+        use crate::permiso::InputPermission::{Allowed, Denied};
+        use crate::registry::PeerInputAccess::{Granted, Revoked, Unset};
+        // Concedido y par aún pareado → `Granted` junto con cache `Some(true)`.
+        assert_eq!(
+            resolve_input_authorization(Allowed, true, Unset),
+            InputAuthorization {
+                cache: Some(true),
+                persist: Some(Granted),
+            }
+        );
+        // Maestro denegado: `Revoked`, esté o no pareado (pega).
+        assert_eq!(
+            resolve_input_authorization(Denied, true, Unset),
+            InputAuthorization {
+                cache: Some(false),
+                persist: Some(Revoked),
+            }
+        );
+        assert_eq!(
+            resolve_input_authorization(Denied, false, Unset),
+            InputAuthorization {
+                cache: Some(false),
+                persist: Some(Revoked),
+            }
+        );
+        // Concedido pero ya sin parear: no se persiste nada (falla cerrado).
+        assert_eq!(
+            resolve_input_authorization(Allowed, false, Unset),
+            InputAuthorization {
+                cache: Some(false),
+                persist: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn persistir_el_acceso_por_par_lo_escribe_en_el_registro() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("par-persiste");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _rx) = state_with_session(true).await;
+        state
+            .lock()
+            .await
+            .registry
+            .pin_peer("par", "Teléfono", "AA:BB", "t1");
+
+        persist_peer_input_access(
+            &mut *state.lock().await,
+            "par",
+            1,
+            Some(crate::registry::PeerInputAccess::Granted),
+        );
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("par"),
+            crate::registry::PeerInputAccess::Granted
+        );
+        // `None` no toca nada.
+        persist_peer_input_access(&mut *state.lock().await, "par", 1, None);
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("par"),
+            crate::registry::PeerInputAccess::Granted
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn una_sesion_vieja_no_pisa_el_acceso_por_par_de_la_de_reemplazo() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("par-vieja");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _rx) = state_with_session(true).await;
+        state
+            .lock()
+            .await
+            .registry
+            .pin_peer("par", "Teléfono", "AA:BB", "t1");
+
+        // La sesión actual es la 1; la 999 ya fue reemplazada.
+        persist_peer_input_access(
+            &mut *state.lock().await,
+            "par",
+            999,
+            Some(crate::registry::PeerInputAccess::Revoked),
+        );
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("par"),
+            crate::registry::PeerInputAccess::Unset,
+            "la decisión de una sesión vieja no se asienta"
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn persistir_el_acceso_por_par_informa_si_hubo_cambio_efectivo() {
+        use crate::registry::PeerInputAccess::{Granted, Revoked, Unset};
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("par-bool");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _rx) = state_with_session(true).await;
+        state
+            .lock()
+            .await
+            .registry
+            .pin_peer("par", "Teléfono", "AA:BB", "t1");
+
+        // (valor previo, nuevo, hubo cambio): sólo las transiciones reales emiten.
+        let tabla = [
+            (Unset, Granted, true),
+            (Granted, Granted, false),
+            (Granted, Revoked, true),
+            (Revoked, Revoked, false),
+            (Revoked, Granted, true),
+        ];
+        for (previo, nuevo, esperado) in tabla {
+            state
+                .lock()
+                .await
+                .registry
+                .set_peer_input_access("par", previo);
+            let cambio = persist_peer_input_access(&mut *state.lock().await, "par", 1, Some(nuevo));
+            assert_eq!(cambio, esperado, "{previo:?} -> {nuevo:?}");
+            assert_eq!(state.lock().await.registry.peer_input_access("par"), nuevo);
+        }
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn persistir_el_acceso_por_par_no_informa_cambio_si_no_lo_hubo() {
+        use crate::registry::PeerInputAccess::{Granted, Unset};
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("par-bool-no");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _rx) = state_with_session(true).await;
+        state
+            .lock()
+            .await
+            .registry
+            .pin_peer("par", "Teléfono", "AA:BB", "t1");
+
+        // `None`: no hay nada que persistir.
+        assert!(!persist_peer_input_access(
+            &mut *state.lock().await,
+            "par",
+            1,
+            None
+        ));
+        // Sesión vieja (no es dueña de la ranura): no asienta ni informa cambio.
+        assert!(!persist_peer_input_access(
+            &mut *state.lock().await,
+            "par",
+            999,
+            Some(Granted)
+        ));
+        // Par no pareado (sin entrada): no hay a quién asentarle nada.
+        assert!(!persist_peer_input_access(
+            &mut *state.lock().await,
+            "fantasma",
+            1,
+            Some(Granted)
+        ));
+        assert_eq!(state.lock().await.registry.peer_input_access("par"), Unset);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn el_gate_vivo_bloquea_a_un_par_revocado_con_el_global_concedido() {
+        let (state, _rx) = state_with_input(true, Some(true)).await;
+        state
+            .lock()
+            .await
+            .registry
+            .pin_peer("par", "Teléfono", "AA:BB", "t1");
+        // Sin revocar el par (Unset) y global concedido: pasa.
+        assert!(matches!(
+            input_gate(&state, "par").await,
+            InputGate::Granted
+        ));
+        state
+            .lock()
+            .await
+            .registry
+            .set_peer_input_access("par", crate::registry::PeerInputAccess::Revoked);
+        assert!(matches!(input_gate(&state, "par").await, InputGate::Denied));
+    }
+
+    /// Un estado con dos pares pareados y una sesión viva para cada uno, más un
+    /// inyector falso cuya bandera de suelta devuelve. `XDG_CONFIG_HOME` debe estar
+    /// redirigido (con `ENV_LOCK`) antes de llamar a `revoke_input`/`enable_input`.
+    async fn state_con_dos_pares(
+        cache: Option<bool>,
+    ) -> (Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>) {
+        let state = state_with_identity(real_identity());
+        let (injector, release) = crate::input_inject::InputInjector::for_test(1);
+        {
+            let mut guard = state.lock().await;
+            for id in ["a", "b"] {
+                guard.registry.pin_peer(
+                    id,
+                    "Teléfono",
+                    &format!("FP:{id}"),
+                    "2026-01-01T00:00:00Z",
+                );
+            }
+            let ch = guard.channel.as_mut().unwrap();
+            for id in ["a", "b"] {
+                let (mut s, _rx) = session(true, 1);
+                s.input_granted = cache;
+                ch.sessions.insert(id.into(), s);
+            }
+            ch.input_injector = Some(injector);
+        }
+        (state, release)
+    }
+
+    async fn cache_de(state: &Arc<Mutex<State>>, id: &str) -> Option<bool> {
+        let guard = state.lock().await;
+        guard.channel.as_ref().unwrap().sessions[id].input_granted
+    }
+
+    #[tokio::test]
+    async fn revocar_el_input_de_un_par_lo_persiste_corta_el_cache_y_suelta_los_botones() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("revoke-input");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+
+        assert_eq!(revoke_input(&state, "a").await, Ok(true));
+
+        let guard = state.lock().await;
+        assert_eq!(
+            guard.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Revoked
+        );
+        drop(guard);
+        assert_eq!(
+            cache_de(&state, "a").await,
+            Some(false),
+            "se corta el cache"
+        );
+        assert!(
+            release.load(std::sync::atomic::Ordering::SeqCst),
+            "se pidió soltar los botones"
+        );
+        // Persistido: un registro nuevo leído del disco ve la revocación.
+        let reloaded = crate::registry::Registry::load();
+        assert_eq!(
+            reloaded.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Revoked
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn revocar_el_input_de_un_par_no_toca_a_otro() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("revoke-aislado");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        assert_eq!(revoke_input(&state, "a").await, Ok(true));
+
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("b"),
+            crate::registry::PeerInputAccess::Unset
+        );
+        assert_eq!(cache_de(&state, "b").await, Some(true));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn revocar_el_input_de_un_par_desconocido_devuelve_false_sin_soltar_nada() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("revoke-desconocido");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+
+        assert_eq!(revoke_input(&state, "fantasma").await, Ok(false));
+
+        assert!(!release.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(cache_de(&state, "a").await, Some(true));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn habilitar_el_input_persiste_granted_y_obliga_a_reconsultar_el_permiso_maestro() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("enable-input");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(Some(false)).await;
+        {
+            let mut guard = state.lock().await;
+            guard
+                .registry
+                .set_peer_input_access("a", crate::registry::PeerInputAccess::Revoked);
+            guard
+                .channel
+                .as_mut()
+                .unwrap()
+                .sessions
+                .get_mut("a")
+                .unwrap()
+                .input_authorizing = true;
+        }
+
+        assert_eq!(enable_input(&state, "a").await, Ok(true));
+
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Granted
+        );
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "habilitar un par no saltea el permiso maestro: el cache vuelve a None"
+        );
+        assert!(!state.lock().await.channel.as_ref().unwrap().sessions["a"].input_authorizing);
+        assert_eq!(cache_de(&state, "b").await, Some(false), "otro par intacto");
+        let reloaded = crate::registry::Registry::load();
+        assert_eq!(
+            reloaded.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Granted
+        );
+        assert_eq!(enable_input(&state, "fantasma").await, Ok(false));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn si_no_se_puede_guardar_el_acceso_se_restaura_el_estado_anterior_y_se_propaga_el_error()
+    {
+        let _env = ENV_LOCK.lock().await;
+        // `XDG_CONFIG_HOME` apunta a un archivo: crear el directorio del registro
+        // falla, y `save` devuelve error.
+        let dir = scratch_dir("save-falla");
+        let ocupado = dir.join("es-un-archivo");
+        std::fs::write(&ocupado, b"x").unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &ocupado);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        state
+            .lock()
+            .await
+            .registry
+            .set_peer_input_access("a", crate::registry::PeerInputAccess::Granted);
+
+        let revoked = revoke_input(&state, "a").await;
+        assert!(
+            revoked.is_err(),
+            "el fallo de guardado se propaga: {revoked:?}"
+        );
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Granted,
+            "se restaura el estado previo en memoria"
+        );
+        assert_eq!(
+            cache_de(&state, "a").await,
+            Some(true),
+            "el cache no se corta"
+        );
+        assert!(
+            !release.load(std::sync::atomic::Ordering::SeqCst),
+            "sin cambio durable no se suelta nada"
+        );
+
+        let enabled = enable_input(&state, "b").await;
+        assert!(enabled.is_err());
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("b"),
+            crate::registry::PeerInputAccess::Unset
+        );
+        assert_eq!(cache_de(&state, "b").await, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_tabla_de_autorizacion_respeta_el_orden_de_precedencia() {
+        use crate::permiso::InputPermission::{Allowed, Denied, Unavailable};
+        use crate::registry::PeerInputAccess::{Granted, Revoked, Unset};
+        let auth = |cache, persist| InputAuthorization { cache, persist };
+        // 1. Un par ya `Revoked` gana sobre todo: no se resucita ni se pisa.
+        for master in [Allowed, Denied, Unavailable] {
+            for paired in [true, false] {
+                assert_eq!(
+                    resolve_input_authorization(master, paired, Revoked),
+                    auth(Some(false), None),
+                    "revocado gana: {master:?} pareado={paired}"
+                );
+            }
+        }
+        // 2. Maestro denegado: `Revoked` persistido, esté o no pareado.
+        for current in [Unset, Granted] {
+            assert_eq!(
+                resolve_input_authorization(Denied, true, current),
+                auth(Some(false), Some(Revoked))
+            );
+            assert_eq!(
+                resolve_input_authorization(Denied, false, current),
+                auth(Some(false), Some(Revoked))
+            );
+        }
+        // 3. Par ya no pareado: falla cerrado sin persistir (concedido o no disponible).
+        for master in [Allowed, Unavailable] {
+            assert_eq!(
+                resolve_input_authorization(master, false, Unset),
+                auth(Some(false), None)
+            );
+        }
+        // 4. Concedido y pareado: `Granted` junto con cache `Some(true)`.
+        for current in [Unset, Granted] {
+            assert_eq!(
+                resolve_input_authorization(Allowed, true, current),
+                auth(Some(true), Some(Granted))
+            );
+        }
+        // 5. No disponible y pareado: no decide ni persiste (se reconsulta).
+        for current in [Unset, Granted] {
+            assert_eq!(
+                resolve_input_authorization(Unavailable, true, current),
+                auth(None, None)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn una_revocacion_durante_el_dialogo_gana_aunque_el_maestro_conceda_despues() {
+        use crate::registry::PeerInputAccess::{Granted, Revoked};
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("carrera-revoke");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        // Par `Granted`, cache sin decidir: la consulta al maestro está en vuelo.
+        let (state, _release) = state_con_dos_pares(None).await;
+        state
+            .lock()
+            .await
+            .registry
+            .set_peer_input_access("a", Granted);
+
+        // Mientras el diálogo está abierto, la persona revoca el par.
+        assert_eq!(revoke_input(&state, "a").await, Ok(true));
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+
+        // Recién ahora el maestro responde que sí.
+        let verdict =
+            commit_input_authorization(&state, "a", 1, crate::permiso::InputPermission::Allowed)
+                .await;
+
+        assert_eq!(
+            verdict,
+            Some(false),
+            "la revocación gana sobre la concesión"
+        );
+        assert_eq!(state.lock().await.registry.peer_input_access("a"), Revoked);
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn con_el_maestro_no_disponible_el_par_no_queda_revocado_y_se_reconsulta() {
+        use crate::registry::PeerInputAccess::Unset;
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("maestro-no-disponible");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(None).await;
+
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Unavailable,
+        )
+        .await;
+
+        assert_eq!(verdict, None, "no se decide: el inyector no se toca");
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            Unset,
+            "un fallo transitorio no revoca al par para siempre"
+        );
+        assert_eq!(cache_de(&state, "a").await, None, "se reconsultará");
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn si_desparear_no_se_puede_guardar_el_par_vuelve_completo_y_sigue_revocado() {
+        use crate::registry::PeerInputAccess::Revoked;
+        let _env = ENV_LOCK.lock().await;
+        let dir = scratch_dir("unpair-save-falla");
+        let ocupado = dir.join("es-un-archivo");
+        std::fs::write(&ocupado, b"x").unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &ocupado);
+        let (state, _rx) = state_with_session(true).await;
+        {
+            let mut guard = state.lock().await;
+            guard
+                .registry
+                .pin_peer("par", "Teléfono", "AA:BB", "2026-01-01T00:00:00Z");
+            guard.registry.set_peer_input_access("par", Revoked);
+        }
+
+        let res = unpair_peer_core(&state, "par").await;
+
+        assert!(res.is_err(), "el fallo de guardado se propaga: {res:?}");
+        let guard = state.lock().await;
+        let peer = guard
+            .registry
+            .paired_peer("par")
+            .expect("el par se restauró");
+        assert_eq!(peer.input_access, Revoked, "no vuelve a `Unset`");
+        assert_eq!(peer.first_seen, "2026-01-01T00:00:00Z");
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

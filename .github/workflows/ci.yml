@@ -34,6 +34,10 @@ jobs:
       #
       #   libudev-dev      `libudev-sys`
       #   build-essential  el compilador de C de los `-sys`
+      #
+      # El KVM usa `wayland-client` con el backend Rust puro (sin `client_system`),
+      # así que el binario NO enlaza `libwayland-client` —verificado con `readelf
+      # -d ... | grep NEEDED`— y no hace falta `libwayland-dev` para construir.
       paquetes_rust: >-
         libudev-dev
         build-essential

@@ -19,6 +19,7 @@ mod channel;
 mod hotplug;
 mod icon_extract;
 mod icons;
+mod input_inject;
 mod notify;
 mod permiso;
 mod registry;
@@ -346,6 +347,78 @@ impl ConnectService {
         channel::unpair_peer(&self.state, connection, device_id)
             .await
             .map_err(FdoError::Failed)
+    }
+
+    // ── Toggle de entrada (KVM) por par ──────────────────────────────────────
+    //
+    // `revoke_input`/`enable_input` son el interruptor **por teléfono**, aparte
+    // del permiso maestro global `input` de vasak-permissions. Como el resto del
+    // servicio corren en el bus de **sesión**: cualquier proceso de esa sesión
+    // puede llamarlos, así que este toggle **no** es una frontera contra un
+    // proceso hostil de la misma sesión —uno podría llamar `enable_input` para
+    // re-habilitarse—. Esa frontera la dan el permiso maestro global (que decide
+    // igual: habilitar un par no lo saltea) y el confinamiento del proceso
+    // (AppArmor), no este servicio; acá no hay un secreto que un proceso de la
+    // sesión no pueda, de todos modos, conseguir de otra forma.
+
+    /// Revoca el acceso a la entrada (KVM) de un par: deja su estado por par en
+    /// `Revoked` y, si está conectado, le suelta cualquier botón apretado. La
+    /// revocación **pega**: el par no vuelve a pasar la puerta de entrada ni se le
+    /// vuelve a preguntar hasta re-habilitarlo con [`ConnectService::enable_input`].
+    ///
+    /// Es un control por teléfono, **aparte** del permiso global `input` de
+    /// vasak-permissions (el interruptor maestro, por binario, que queda como está).
+    /// Devuelve error si el cambio no se pudo guardar —al reiniciar volvería el
+    /// acceso viejo—; `false` si no había un par pareado con ese id.
+    async fn revoke_input(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        device_id: &str,
+    ) -> Result<bool, FdoError> {
+        let changed = channel::revoke_input(&self.state, device_id)
+            .await
+            .map_err(FdoError::Failed)?;
+        if changed {
+            // Para que el panel repinte el toggle del par sin tener que sondear.
+            channel::emit_peer_changed(connection).await;
+        }
+        Ok(changed)
+    }
+
+    /// Re-habilita el acceso a la entrada (KVM) de un par revocado: deja su estado
+    /// por par en `Granted`. El permiso global `input` sigue decidiendo —habilitar
+    /// un par no lo saltea—: el próximo evento del par reconsulta el maestro.
+    ///
+    /// Devuelve error si el cambio no se pudo guardar; `false` si no había un par
+    /// pareado con ese id.
+    async fn enable_input(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        device_id: &str,
+    ) -> Result<bool, FdoError> {
+        let changed = channel::enable_input(&self.state, device_id)
+            .await
+            .map_err(FdoError::Failed)?;
+        if changed {
+            channel::emit_peer_changed(connection).await;
+        }
+        Ok(changed)
+    }
+
+    /// El estado del toggle de entrada (KVM) **por par**, de sólo lectura. Es el
+    /// lado de lectura de [`ConnectService::revoke_input`]/[`ConnectService::enable_input`],
+    /// para que una UI por-dispositivo pinte el interruptor —y sepa cuál mostrar—
+    /// sin sondear ni cambiar nada. Devuelve `"unset"`, `"granted"` o `"revoked"`;
+    /// un `device_id` desconocido (o sin pareo) da `"unset"`, el default, sin error.
+    /// No toca el estado por par ni el inyector.
+    async fn peer_input_access(&self, device_id: &str) -> String {
+        self.state
+            .lock()
+            .await
+            .registry
+            .peer_input_access(device_id)
+            .as_str()
+            .to_owned()
     }
 
     /// La última batería conocida de un par: `(conocida, nivel 0–100, cargando)`.
