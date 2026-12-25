@@ -101,6 +101,24 @@ pub struct Stopped {
     pub id: String,
 }
 
+/// El resultado de [`ScreencastBridge::confirm_still_running`]: hay que distinguir
+/// «el helper murió y lo cortamos acá» de «ya no hay flujo de este `id`», porque el
+/// segundo caso ya fue limpiado por quien lo quitó y repetir el teardown estaría de
+/// más. Confundir los dos —devolver `None` para ambos— hacía que, cuando el
+/// recolector se había llevado el helper, el arranque reportara éxito con el flujo
+/// ya inactivo.
+pub enum StartupCheck {
+    /// El helper de este `id` sigue vivo: el arranque quedó bueno.
+    Alive,
+    /// El helper de este `id` ya había muerto apenas arrancó. Se cortó acá; hay que
+    /// terminar la limpieza con esto (destruir la salida, emitir el estado).
+    Died(Stopped),
+    /// Ya no hay un flujo de este `id`: lo quitó el recolector o un corte concurrente
+    /// entre el arranque y esta comprobación. El arranque **no** quedó activo, pero
+    /// la limpieza ya la hizo quien lo quitó, así que no hay que repetirla.
+    Gone,
+}
+
 struct Running {
     device_id: String,
     session_id: u64,
@@ -164,14 +182,26 @@ impl ScreencastBridge {
     }
 
     /// Fija la tarea que sirve el side-stream, para poder abortarla al cortar. Sólo
-    /// la fija si el flujo activo es el de este `id` (si entre medio lo reemplazó
-    /// otro, la tarea vieja no es de este `running` y no se guarda).
-    pub fn attach_serve_task(&mut self, id: &str, task: tokio::task::JoinHandle<()>) {
+    /// la fija si el flujo activo es el de este `id`. Si entre el spawn y acá el flujo
+    /// cambió o se cortó (ya no hay `running`, o es de otro `id`), la tarea **no es de
+    /// este flujo**: se devuelve sin guardar, para que el llamador la aborte. Así una
+    /// tarea que quedó esperando en `accept()` no retiene el puerto efímero hasta su
+    /// timeout —cerrando la ventana spawn→attach, en la que un corte concurrente toma
+    /// el `running` con `serve_task` todavía en `None` y por eso no la aborta él—.
+    #[must_use = "la tarea devuelta no quedó guardada: hay que abortarla para no colgarla en accept()"]
+    pub fn attach_serve_task(
+        &mut self,
+        id: &str,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         match self.running.as_mut() {
-            Some(running) if running.id == id => running.serve_task = Some(task),
-            // El flujo cambió o ya no hay: la tarea no es de este `running`. No se
-            // aborta acá —puede estar terminando sola—; su propio cierre limpia.
-            _ => {}
+            Some(running) if running.id == id => {
+                running.serve_task = Some(task);
+                None
+            }
+            // El flujo cambió o ya no hay: la tarea no es de este `running`. Se
+            // devuelve para que el llamador la aborte.
+            _ => Some(task),
         }
     }
 
@@ -308,9 +338,12 @@ impl ScreencastBridge {
     }
 
     /// Comprueba, justo después de arrancar, que el helper de este `id` no haya
-    /// muerto ya (un exec que falla, un helper que sale apenas arranca). Si murió,
-    /// corta y devuelve lo de la limpieza; si sigue vivo —o el flujo activo no es el
-    /// de este `id`—, `None`.
+    /// muerto ya (un exec que falla, un helper que sale apenas arranca). Devuelve
+    /// [`StartupCheck::Alive`] si sigue vivo, [`StartupCheck::Died`] si murió (ya
+    /// cortado acá, con lo de la limpieza), y [`StartupCheck::Gone`] si el flujo
+    /// activo ya no es el de este `id` —lo quitó el recolector o un corte
+    /// concurrente, que ya limpió—. Distinguir `Died` de `Gone` importa: en `Gone`
+    /// no hay teardown que repetir, pero el arranque igual falló.
     ///
     /// Es una comprobación **inmediata**, sin espera: confirma que el arranque llegó
     /// a producir un proceso vivo, no que la captura funcione ni que lleguen marcos
@@ -318,16 +351,24 @@ impl ScreencastBridge {
     /// muere más tarde corte el flujo lo nota [`reap`] o la tarea que sirve, que
     /// emiten el cambio de estado). Cierra el hueco de «el arranque devolvió éxito
     /// aunque el helper ya no estaba».
-    pub async fn confirm_still_running(&mut self, id: &str) -> Option<Stopped> {
+    pub async fn confirm_still_running(&mut self, id: &str) -> StartupCheck {
         let dead = match self.running.as_mut() {
             Some(running) if running.id == id => matches!(running.child.try_wait(), Ok(Some(_))),
-            _ => return None,
+            // Ya no hay flujo de este `id` (el recolector o un corte concurrente lo
+            // quitó y ya limpió): el arranque no quedó activo, y no hay teardown que
+            // repetir.
+            _ => return StartupCheck::Gone,
         };
         if dead {
             warn!(%id, "segunda pantalla: el helper de captura murió apenas arrancó");
-            self.stop().await
+            // `running` sigue presente (no hubo `await` desde que se comprobó), así
+            // que `stop` devuelve `Some`; aun así, si no hubiera nada que cortar, es
+            // un `Gone`.
+            self.stop()
+                .await
+                .map_or(StartupCheck::Gone, StartupCheck::Died)
         } else {
-            None
+            StartupCheck::Alive
         }
     }
 
@@ -663,7 +704,8 @@ mod tests {
         let mut bridge = ScreencastBridge::default();
         bridge.start(params("pixel", "s1")).unwrap();
         let (handle, rx) = parked_task();
-        bridge.attach_serve_task("s1", handle);
+        // Es el flujo activo: se guarda, así que no devuelve ninguna huérfana.
+        assert!(bridge.attach_serve_task("s1", handle).is_none());
 
         bridge.stop().await.expect("había una");
         assert!(was_aborted(rx).await, "la tarea que sirve debía abortarse");
@@ -684,11 +726,16 @@ mod tests {
         // La tarea se suelta a sí misma antes de su limpieza: el corte no la aborta
         // (si no, se abortaría a mitad de su propio desarmado).
         let (handle, rx) = parked_task();
-        bridge.attach_serve_task("s1", handle);
+        assert!(bridge.attach_serve_task("s1", handle).is_none());
         bridge.detach_serve_task("s1");
-        // Una tarea de otro flujo no se guarda.
+        // Una tarea de otro flujo no se guarda: se devuelve para que el llamador la
+        // aborte. Acá, a propósito, no se aborta, para comprobar que el corte del
+        // puente no toca una tarea que nunca guardó.
         let (other, other_rx) = parked_task();
-        bridge.attach_serve_task("otro-id", other);
+        assert!(
+            bridge.attach_serve_task("otro-id", other).is_some(),
+            "una tarea ajena se devuelve, no se guarda"
+        );
 
         bridge.stop().await.expect("había una");
         assert!(!was_aborted(rx).await, "la soltada no debe abortarse");
@@ -727,8 +774,8 @@ mod tests {
         // Sin esperar a una captura real: sólo a que el proceso ya haya salido.
         let mut stopped = None;
         for _ in 0..100 {
-            stopped = bridge.confirm_still_running("s1").await;
-            if stopped.is_some() {
+            if let StartupCheck::Died(s) = bridge.confirm_still_running("s1").await {
+                stopped = Some(s);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -751,10 +798,22 @@ mod tests {
             fake_helper(&dir, "exec sleep 30"),
         );
         let mut bridge = ScreencastBridge::default();
-        assert!(bridge.confirm_still_running("s1").await.is_none());
+        // Sin ningún flujo arrancado: no hay nada de este `id`, así que `Gone`.
+        assert!(matches!(
+            bridge.confirm_still_running("s1").await,
+            StartupCheck::Gone
+        ));
         bridge.start(params("pixel", "s1")).unwrap();
-        assert!(bridge.confirm_still_running("s1").await.is_none());
-        assert!(bridge.confirm_still_running("otro").await.is_none());
+        // El helper de «s1» sigue vivo: `Alive`, no se corta.
+        assert!(matches!(
+            bridge.confirm_still_running("s1").await,
+            StartupCheck::Alive
+        ));
+        // Un id ajeno no es el flujo activo: `Gone`, y no se corta «s1».
+        assert!(matches!(
+            bridge.confirm_still_running("otro").await,
+            StartupCheck::Gone
+        ));
         assert!(bridge.is_active());
         bridge.stop().await;
 
@@ -764,7 +823,10 @@ mod tests {
         let mut stdout = bridge.start(params("pixel", "s2")).unwrap();
         // Su salida se cierra cuando el helper sale: ya murió.
         stdout.read_to_end(&mut Vec::new()).await.unwrap();
-        assert!(bridge.confirm_still_running("s1").await.is_none());
+        assert!(matches!(
+            bridge.confirm_still_running("s1").await,
+            StartupCheck::Gone
+        ));
         assert!(bridge.is_active());
         bridge.stop().await;
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
