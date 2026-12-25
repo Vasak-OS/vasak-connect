@@ -5374,4 +5374,85 @@ mod tests {
             SessionRegistration::Admitted { paired: true }
         ));
     }
+
+    // ── Segunda pantalla: espera acotada de init del helper ─────────────────
+
+    #[tokio::test]
+    async fn un_helper_que_muere_poco_despues_de_arrancar_falla_el_arranque() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        // Vivo en el primer chequeo, muerto a los 200 ms: el hueco del chequeo único.
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "sleep 0.2\nexit 1"),
+        );
+        let (state, _rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let check = await_screencast_startup(&state, "s1", Duration::from_secs(2)).await;
+
+        assert!(
+            matches!(check, screencast::StartupCheck::Died(_)),
+            "el helper murió dentro del plazo: tiene que reportarse como muerto"
+        );
+        assert!(
+            !state.lock().await.second_screen.is_active(),
+            "el flujo con el helper muerto no queda activo"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_helper_vivo_sobrevive_el_plazo_y_la_espera_no_cuelga() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (state, _rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let started = std::time::Instant::now();
+        let check = await_screencast_startup(&state, "s1", Duration::from_millis(60)).await;
+        let elapsed = started.elapsed();
+
+        assert!(matches!(check, screencast::StartupCheck::Alive));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "la espera respeta el plazo acotado: tardó {elapsed:?}"
+        );
+        assert!(state.lock().await.second_screen.is_active());
+        // Limpieza: no dejar el `sleep 30` huérfano.
+        let _ = state.lock().await.second_screen.stop().await;
+    }
+
+    #[tokio::test]
+    async fn sin_flujo_arrancado_la_espera_de_init_devuelve_gone() {
+        let (state, _rx) = state_with_paired_session(7);
+
+        let check = await_screencast_startup(&state, "s1", Duration::from_millis(60)).await;
+
+        assert!(matches!(check, screencast::StartupCheck::Gone));
+    }
+
+    #[tokio::test]
+    async fn confirmar_el_arranque_falla_si_el_helper_muere_poco_despues() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "sleep 0.1\nexit 1"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, _rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let result = confirm_screencast_started(&state, &connection, "s1").await;
+
+        assert!(
+            result.is_err(),
+            "el arranque no puede dar éxito con el helper muerto"
+        );
+        assert!(!state.lock().await.second_screen.is_active());
+    }
 }
