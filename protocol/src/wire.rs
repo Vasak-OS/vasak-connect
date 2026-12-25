@@ -35,14 +35,22 @@ use serde::{Deserialize, Serialize};
 /// o bloquear el escritorio. Es más sensible que la reproducción, así que además
 /// del pareo pasa por un permiso por capacidad revocable del lado del daemon.
 ///
-/// La versión 5 suma el control de entrada ([`Message::Input`]): el teléfono mueve
+/// La versión 5 suma la segunda pantalla ([`Message::ScreencastRequest`],
+/// [`Message::ScreencastOffer`], [`Message::ScreencastStop`]): el teléfono pide
+/// que una salida headless del escritorio se le transmita como pantalla extendida.
+/// Como la energía, pasa por un permiso por capacidad revocable (`second-screen`)
+/// además del pareo. El códec se negocia en el ofrecimiento ([`ScreencastCodec`]);
+/// una punta en la versión 4 no conoce estos mensajes y los rechazaría al
+/// deserializar, por eso se negocia la versión en el `Hello` antes de mandarlos.
+///
+/// La versión 6 suma el control de entrada ([`Message::Input`]): el teléfono mueve
 /// el puntero, hace clic, hace scroll y (a futuro) teclea en el escritorio. Es tan
 /// sensible como la energía —inyecta eventos en cualquier ventana—, así que
 /// comparte su puerta: además del pareo pasa por un permiso por capacidad
-/// revocable del lado del daemon. Una punta en la versión 4 no conoce el mensaje y
-/// lo rechazaría al deserializar; por eso se negocia la versión en el `Hello`
-/// antes de mandarlo, en vez de que falle a mitad de la conversación.
-pub const PROTOCOL_VERSION: u16 = 5;
+/// revocable del lado del daemon. Una punta en una versión anterior no conoce el
+/// mensaje y lo rechazaría al deserializar; por eso se negocia la versión en el
+/// `Hello` antes de mandarlo, en vez de que falle a mitad de la conversación.
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// El tipo de servicio DNS-SD que el daemon publica y la app busca.
 ///
@@ -242,6 +250,59 @@ pub struct FileOffer {
     pub payload_port: u16,
 }
 
+/// El códec con el que viaja el video de la segunda pantalla.
+///
+/// El enum lleva las **dos** variantes desde el día uno, aunque este corte sólo
+/// implemente [`ScreencastCodec::Mjpeg`]: tenerlo en el contrato desde el inicio
+/// deja subir a H.264 más adelante sin tocar el protocolo ni volver a negociar la
+/// versión. El teléfono mira el códec del [`Message::ScreencastOffer`] para elegir
+/// cómo decodificar; un códec que esta versión no conoce **falla al deserializar**,
+/// igual que el resto del contrato.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreencastCodec {
+    /// H.264 (Annex-B). Reservado: no se implementa en este corte.
+    H264,
+    /// Motion-JPEG: cada marco es un JPEG completo y autocontenido. Es el códec
+    /// del MVP —cero codificación por hardware, cero nativo— y el que prueba toda
+    /// la cañería punta a punta.
+    Mjpeg,
+}
+
+impl ScreencastCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScreencastCodec::H264 => "h264",
+            ScreencastCodec::Mjpeg => "mjpeg",
+        }
+    }
+}
+
+/// El pedido de segunda pantalla que el teléfono manda al escritorio.
+///
+/// Lo manda el **teléfono** porque es quien conoce su propia geometría y
+/// densidad: la salida headless del escritorio nace con ese tamaño, y el
+/// consentimiento nace donde está el hardware. El escritorio contesta con un
+/// [`Message::ScreencastOffer`] tras chequear el permiso por capacidad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreencastRequest {
+    /// Ancho en píxeles de la pantalla extendida.
+    pub width: u32,
+    /// Alto en píxeles de la pantalla extendida.
+    pub height: u32,
+    /// Refresco pedido, en milihercios (p. ej. `60000` = 60 Hz), para no perder los
+    /// refrescos fraccionarios (59,94 Hz). En este corte el escritorio lo usa como
+    /// **cadencia del stream** (cada cuánto emite un marco MJPEG), no para fijar el
+    /// modo de la salida headless: ésa toma el refresco por defecto de Wayfire (ver la
+    /// decisión least-privilege en el daemon).
+    pub refresh_mhz: u32,
+    /// Densidad de la pantalla del teléfono, en puntos por pulgada. **Informativa por
+    /// ahora**: el escritorio la transporta pero todavía no la usa para un factor de
+    /// escala de la salida headless. El campo existe desde ya para no cambiar el
+    /// contrato cuando el escalado entre.
+    pub density: u32,
+}
+
 /// Todo lo que viaja por la sesión de control, en un solo tipo etiquetado.
 ///
 /// `tag = "type"` hace que cada mensaje lleve su nombre adentro
@@ -311,6 +372,32 @@ pub enum Message {
     FileResult {
         id: String,
         ok: bool,
+    },
+    /// El teléfono pide ser una pantalla extendida del escritorio. El escritorio
+    /// chequea el permiso por capacidad (`second-screen`), crea la salida headless
+    /// y contesta con [`Message::ScreencastOffer`]. La decisión de confianza pura
+    /// está en [`crate::pure::decide_incoming_screencast`].
+    ScreencastRequest(ScreencastRequest),
+    /// El escritorio ofrece el flujo de video de la segunda pantalla. Como
+    /// [`FileOffer`] pero **sin `size`**: el flujo es abierto, no un archivo de
+    /// largo conocido. El teléfono se conecta a `payload_port` (TLS mutuo, misma
+    /// identidad y pinning que la sesión de control) y lee marcos con prefijo de
+    /// largo de 4 bytes; cada marco es un JPEG completo cuando `codec` es
+    /// [`ScreencastCodec::Mjpeg`].
+    ScreencastOffer {
+        /// Identifica este flujo, para casar el ofrecimiento con el
+        /// [`Message::ScreencastStop`] que lo corta.
+        id: String,
+        /// Puerto TCP donde esperan los marcos, en la misma dirección que la
+        /// sesión de control.
+        payload_port: u16,
+        codec: ScreencastCodec,
+    },
+    /// Corta la segunda pantalla. La puede mandar cualquiera de las dos puntas: el
+    /// teléfono cuando el usuario cierra la pantalla, el escritorio cuando la corta
+    /// desde el panel o cuando el par se va.
+    ScreencastStop {
+        id: String,
     },
 }
 
@@ -569,8 +656,94 @@ mod tests {
     }
 
     #[test]
-    fn la_version_del_protocolo_es_la_5() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+    fn la_version_del_protocolo_es_la_6() {
+        assert_eq!(PROTOCOL_VERSION, 6);
+    }
+
+    #[test]
+    fn el_pedido_de_segunda_pantalla_va_en_snake_case_y_sobrevive_al_viaje() {
+        let msg = Message::ScreencastRequest(ScreencastRequest {
+            width: 2400,
+            height: 1080,
+            refresh_mhz: 60_000,
+            density: 420,
+        });
+        assert_eq!(
+            json(&msg),
+            serde_json::json!({
+                "type": "screencast_request",
+                "width": 2400,
+                "height": 1080,
+                "refresh_mhz": 60000,
+                "density": 420
+            })
+        );
+        assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+    }
+
+    #[test]
+    fn el_ofrecimiento_de_segunda_pantalla_lleva_el_codec_en_snake_case() {
+        for (codec, tag) in [
+            (ScreencastCodec::Mjpeg, "mjpeg"),
+            (ScreencastCodec::H264, "h264"),
+        ] {
+            let msg = Message::ScreencastOffer {
+                id: "s1".into(),
+                payload_port: 40123,
+                codec,
+            };
+            assert_eq!(
+                json(&msg),
+                serde_json::json!({
+                    "type": "screencast_offer",
+                    "id": "s1",
+                    "payload_port": 40123,
+                    "codec": tag
+                })
+            );
+            assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+            assert_eq!(codec.as_str(), tag);
+        }
+    }
+
+    #[test]
+    fn el_corte_de_segunda_pantalla_va_en_snake_case_y_sobrevive_al_viaje() {
+        let msg = Message::ScreencastStop { id: "s1".into() };
+        assert_eq!(
+            json(&msg),
+            serde_json::json!({"type": "screencast_stop", "id": "s1"})
+        );
+        assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+    }
+
+    #[test]
+    fn un_codec_de_segunda_pantalla_desconocido_no_se_decodifica() {
+        assert!(
+            decode(br#"{"type":"screencast_offer","id":"s1","payload_port":1,"codec":"av1"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn un_mensaje_de_segunda_pantalla_con_campos_faltantes_no_se_decodifica() {
+        // Al pedido le falta la densidad.
+        assert!(decode(
+            br#"{"type":"screencast_request","width":1,"height":1,"refresh_mhz":60000}"#
+        )
+        .is_err());
+        // Al ofrecimiento le falta el códec y el puerto.
+        assert!(decode(br#"{"type":"screencast_offer","id":"s1","payload_port":1}"#).is_err());
+        assert!(decode(br#"{"type":"screencast_offer","id":"s1","codec":"mjpeg"}"#).is_err());
+        // Al corte le falta el id.
+        assert!(decode(br#"{"type":"screencast_stop"}"#).is_err());
+    }
+
+    #[test]
+    fn un_puerto_fuera_de_rango_en_el_ofrecimiento_no_se_decodifica() {
+        assert!(decode(
+            br#"{"type":"screencast_offer","id":"s1","payload_port":70000,"codec":"mjpeg"}"#
+        )
+        .is_err());
     }
 
     #[test]

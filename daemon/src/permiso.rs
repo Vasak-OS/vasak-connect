@@ -49,6 +49,13 @@ pub const POWER: &str = "power";
 /// trato de permiso por capacidad revocable que falla cerrado.
 pub const INPUT: &str = "input";
 
+/// La segunda pantalla, tal como la nombra el servicio de permisos. Es un recurso
+/// aparte: la persona concede o revoca «el teléfono puede recibir una pantalla
+/// extendida del equipo» por su cuenta. El recurso lo agrega `vasak-permissions`
+/// con este mismo id de string; si no está, la consulta falla cerrado y la segunda
+/// pantalla no arranca.
+pub const SECOND_SCREEN: &str = "second-screen";
+
 /// Cuánto se espera una respuesta.
 ///
 /// Generoso a propósito: si es la primera vez, del otro lado hay una persona
@@ -157,6 +164,7 @@ mod tests {
         assert_eq!(CAMERA, "camera");
         assert_eq!(POWER, "power");
         assert_eq!(INPUT, "input");
+        assert_eq!(SECOND_SCREEN, "second-screen");
     }
 
     /// El permiso de entrada es un recurso propio: si compartiera nombre con otro,

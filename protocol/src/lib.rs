@@ -240,6 +240,32 @@ pub struct WebcamState {
     pub size: String,
 }
 
+// ── Second screen ─────────────────────────────────────────────────────────────
+
+/// Lo que está haciendo la segunda pantalla, para que el panel y la pantalla de
+/// ajustes muestren «Pixel 8 como 2ª pantalla» y puedan cortarla.
+///
+/// Se reporta por D-Bus (`second_screen_state` y la señal `second_screen_changed`)
+/// como lo hace [`WebcamState`] con la cámara. A diferencia de la cámara, no hay un
+/// recurso de sistema que pueda faltar (como el módulo del loopback), así que no
+/// lleva un campo equivalente a `device`: una segunda pantalla inactiva es
+/// simplemente `active = false` con el resto vacío.
+#[cfg(feature = "dbus")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SecondScreenState {
+    /// Si hay un teléfono recibiendo una salida del escritorio ahora.
+    pub active: bool,
+    /// `device_id` del par que la está recibiendo. Vacío salvo que `active`.
+    pub device_id: String,
+    /// Nombre de la salida headless de Wayfire que se transmite, p. ej.
+    /// `HEADLESS-1`. Vacío salvo que `active`.
+    pub output: String,
+    /// Ancho en píxeles de la salida transmitida. 0 salvo que `active`.
+    pub width: u32,
+    /// Alto en píxeles de la salida transmitida. 0 salvo que `active`.
+    pub height: u32,
+}
+
 // ── Errors ──────────────────────────────────────────────────────────────────
 
 /// Reasons a request cannot be honoured, phrased so the caller can decide
@@ -262,4 +288,11 @@ pub mod errors {
     /// The bridge is already streaming. A v4l2 device takes one producer, so a
     /// second camera cannot be added; the caller has to stop the first.
     pub const WEBCAM_BUSY: &str = "ar.net.vasak.os.Connect.WebcamBusy";
+    /// Ya hay una segunda pantalla activa. En este corte se transmite una sola a
+    /// la vez; para empezar otra hay que cortar la primera.
+    pub const SECOND_SCREEN_BUSY: &str = "ar.net.vasak.os.Connect.SecondScreenBusy";
+    /// No se pudo hablar con el IPC de Wayfire para crear o destruir la salida
+    /// headless. El fix no es reintentar: o falta el socket (`$WAYFIRE_SOCKET`) o
+    /// el compositor no es Wayfire.
+    pub const WAYFIRE_IPC: &str = "ar.net.vasak.os.Connect.WayfireIpc";
 }

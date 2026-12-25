@@ -10,6 +10,14 @@ license.workspace = true
 name = "vasak-connect"
 path = "src/main.rs"
 
+# El helper de captura de la segunda pantalla. Es un binario aparte a propósito:
+# `permisos-globales` de Wayfire da los protocolos de captura privilegiados sólo a
+# un ejecutable identificado por su ruta `/usr/bin/...`, así que la captura la hace
+# este helper empaquetado y no el daemon. Se instala a /usr/bin desde PKGBUILDS.
+[[bin]]
+name = "vasak-connect-screencast"
+path = "src/screencast_helper.rs"
+
 [dependencies]
 # The XDG base directories: the rule that a relative or empty variable is
 # ignored lives there and not in a copy here.
@@ -65,6 +73,11 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 oo7 = "0.6"
 # Borra de la memoria las copias intermedias de la clave privada tras usarlas.
 zeroize = "1"
+# Codificador JPEG en Rust puro, sin dependencias ni `cmake`, para el MVP MJPEG de
+# la segunda pantalla: el helper `vasak-connect-screencast` codifica cada marco por
+# software. La serie 0.6 es edition 2021 y MSRV baja; sólo la usa ese binario, no el
+# daemon. Al pasar a H.264/VA-API esto se reemplaza sin tocar el protocolo.
+jpeg-encoder = "0.6"
 
 [dev-dependencies]
 # Pruebas de propiedad sobre lo que devuelven `adb` y `scrcpy`. Es lo único de
@@ -73,3 +86,5 @@ zeroize = "1"
 proptest = "1"
 # Directorios temporales para las pruebas de la caché de íconos.
 tempfile = "3"
+# Una conexión D-Bus par-a-par (sin bus) para probar los brazos que emiten señales.
+zbus = { version = "5", features = ["tokio", "p2p"] }

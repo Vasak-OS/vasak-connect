@@ -854,6 +854,25 @@ pub fn decide_incoming_power(paired: bool, granted: bool) -> bool {
     paired && granted
 }
 
+// ── Segunda pantalla (screencast) ────────────────────────────────────────────
+
+/// Si se admite un pedido de segunda pantalla que empuja un par, dados el pareo y
+/// si el permiso por capacidad quedó **concedido**.
+///
+/// Es la misma puerta estricta que la de energía, y por el mismo motivo:
+/// transmitir una salida del escritorio a otro aparato expone lo que la persona
+/// arrastre ahí, así que no alcanza con estar pareado —como sí alcanza para la
+/// reproducción—; hace falta además el permiso por capacidad (`second-screen`).
+/// **Falla cerrado**: `granted` es `true` sólo cuando el servicio de permisos
+/// contestó que sí; si denegó, no está, no contesta o tarda demasiado, el que
+/// llama pasa `false` y acá no se actúa. Vive en una función pura para poder
+/// probar las tres salidas (concedido → transmite; denegado o no consultable → no
+/// transmite) sin un bus. Es gemela de [`decide_incoming_power`]: cualquier cambio
+/// a la regla de composición vale para las dos.
+pub fn decide_incoming_screencast(paired: bool, granted: bool) -> bool {
+    paired && granted
+}
+
 /// El método de `org.freedesktop.login1.Manager` que corresponde a una acción de
 /// energía. `Suspend` toma un `bool` (interactivo) y `LockSession` el id de la
 /// sesión; esos argumentos los arma la capa que toca D-Bus. Aislado para probar
@@ -1058,6 +1077,39 @@ mod tests {
     fn la_energia_no_actua_sin_parear_aunque_el_permiso_este_concedido() {
         assert!(!decide_incoming_power(false, true));
         assert!(!decide_incoming_power(false, false));
+    }
+
+    #[test]
+    fn la_segunda_pantalla_transmite_solo_si_esta_pareado_y_el_permiso_esta_concedido() {
+        assert!(decide_incoming_screencast(true, true));
+    }
+
+    // `granted == false` cubre «denegado» y «no se pudo consultar»: falla cerrado.
+    #[test]
+    fn la_segunda_pantalla_no_transmite_con_permiso_denegado_o_no_consultable() {
+        assert!(!decide_incoming_screencast(true, false));
+    }
+
+    #[test]
+    fn la_segunda_pantalla_no_transmite_sin_parear_aunque_el_permiso_este_concedido() {
+        assert!(!decide_incoming_screencast(false, true));
+        assert!(!decide_incoming_screencast(false, false));
+    }
+
+    #[test]
+    fn la_decision_de_segunda_pantalla_es_un_y_logico_de_pareo_y_permiso() {
+        for (paired, granted, expected) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                decide_incoming_screencast(paired, granted),
+                expected,
+                "paired={paired} granted={granted}"
+            );
+        }
     }
 
     #[test]
