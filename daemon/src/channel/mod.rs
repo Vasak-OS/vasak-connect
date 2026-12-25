@@ -4875,6 +4875,13 @@ mod tests {
     // sirve; con él, falla antes de encolar nada.
     #[tokio::test]
     async fn si_el_flujo_activo_ya_no_es_el_de_este_id_la_oferta_falla_sin_encolar_nada() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        // Helper falso: `start()` no debe depender del binario real de captura.
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
         let (_server, connection) = test_connection().await;
         let (state, mut rx) = state_with_paired_session(7);
         state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
@@ -4896,6 +4903,7 @@ mod tests {
             "el flujo activo ajeno no se toca"
         );
         state.lock().await.second_screen.stop().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
     /// Espera a que el puerto del flujo (el de la oferta) se pueda volver a abrir: señal
