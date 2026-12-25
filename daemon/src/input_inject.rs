@@ -1056,19 +1056,20 @@ mod tests {
         }
     }
 
-    /// Decodifica lo escrito por el cliente y se queda con los pedidos del puntero.
-    fn leer_pedidos(peer: &mut std::os::unix::net::UnixStream, pointer_id: u32) -> Vec<Pedido> {
-        use std::io::Read;
-        peer.set_nonblocking(true).unwrap();
-        let mut bytes = Vec::new();
-        let _ = peer.read_to_end(&mut bytes);
+    /// Decodifica los mensajes **completos** de `bytes` y se queda con los pedidos del
+    /// puntero. Devuelve también cuántos bytes consumió: un mensaje a medio llegar
+    /// (lectura parcial del socket) se deja para la próxima vuelta.
+    fn decodificar_pedidos(bytes: &[u8], pointer_id: u32) -> (Vec<Pedido>, usize) {
         let mut pedidos = Vec::new();
         let mut i = 0;
         while i + 8 <= bytes.len() {
             let id = u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap());
             let cabecera = u32::from_ne_bytes(bytes[i + 4..i + 8].try_into().unwrap());
             let (size, opcode) = ((cabecera >> 16) as usize, (cabecera & 0xffff) as u16);
-            assert!(size >= 8 && i + size <= bytes.len(), "mensaje truncado");
+            assert!(size >= 8, "mensaje corrupto");
+            if i + size > bytes.len() {
+                break;
+            }
             if id == pointer_id {
                 let palabra = |n: usize| {
                     u32::from_ne_bytes(bytes[i + 8 + 4 * n..i + 12 + 4 * n].try_into().unwrap())
@@ -1084,6 +1085,69 @@ mod tests {
             }
             i += size;
         }
+        (pedidos, i)
+    }
+
+    /// Decodifica lo escrito por el cliente y se queda con los pedidos del puntero.
+    fn leer_pedidos(peer: &mut std::os::unix::net::UnixStream, pointer_id: u32) -> Vec<Pedido> {
+        use std::io::Read;
+        peer.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let _ = peer.read_to_end(&mut bytes);
+        let (pedidos, consumidos) = decodificar_pedidos(&bytes, pointer_id);
+        assert_eq!(consumidos, bytes.len(), "mensaje truncado");
+        pedidos
+    }
+
+    /// Como [`correr_inyector`], pero **sin cerrar el canal**: el hilo queda vivo, bloqueado
+    /// en la cola ya drenada, y se leen del socket los primeros `esperados` pedidos. Sirve
+    /// para ver el estado de los botones **al terminar de drenar**, antes de que la suelta
+    /// de salida (al cerrar el canal) tape un botón trabado. No duerme: bloquea en la
+    /// lectura del socket hasta que llega lo esperado, con un techo para no colgar.
+    fn correr_inyector_abierto(
+        cmds: Vec<InjectorCmd>,
+        release_epoch: u64,
+        force_release: u8,
+        esperados: usize,
+    ) -> Vec<Pedido> {
+        use std::io::Read;
+        use wayland_client::Proxy;
+        let banco = banco_wayland(None);
+        let pointer_id = banco.pointer.id().protocol_id();
+        let mut peer = banco.peer;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<InjectorCmd>(64);
+        for cmd in cmds {
+            tx.send(cmd).unwrap();
+        }
+        let force = Arc::new(AtomicU8::new(force_release));
+        let (connection, queue, pointer) = (banco.connection, banco.queue, banco.pointer);
+        let hilo = std::thread::spawn(move || {
+            run_injector(
+                connection,
+                queue,
+                pointer,
+                rx,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(release_epoch)),
+                force,
+            );
+        });
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut pedidos = Vec::new();
+        while pedidos.len() < esperados {
+            let mut trozo = [0u8; 4096];
+            let n = peer
+                .read(&mut trozo)
+                .expect("el inyector no escribió los pedidos esperados a tiempo");
+            assert!(n > 0, "el inyector cerró la conexión antes de tiempo");
+            bytes.extend_from_slice(&trozo[..n]);
+            pedidos = decodificar_pedidos(&bytes, pointer_id).0;
+        }
+        drop(tx);
+        hilo.join().unwrap();
+        pedidos.truncate(esperados);
         pedidos
     }
 
@@ -1270,6 +1334,121 @@ mod tests {
         assert_eq!(
             force.load(Ordering::SeqCst),
             button_bit(PointerButton::Right)
+        );
+    }
+
+    /// Un sink de prueba con cola de `capacidad` y la máscara durable compartida.
+    fn sink_con_cola(
+        capacidad: usize,
+    ) -> (
+        InjectorSink,
+        std::sync::mpsc::Receiver<InjectorCmd>,
+        Arc<AtomicU8>,
+    ) {
+        let (events, rx) = std::sync::mpsc::sync_channel::<InjectorCmd>(capacidad);
+        let force = Arc::new(AtomicU8::new(0));
+        let sink = InjectorSink {
+            events,
+            release: Arc::new(AtomicBool::new(false)),
+            release_epoch: Arc::new(AtomicU64::new(0)),
+            force_release: force.clone(),
+        };
+        (sink, rx, force)
+    }
+
+    fn pulsacion_izquierda(pressed: bool) -> InputEvent {
+        InputEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed,
+        }
+    }
+
+    #[test]
+    fn pulsar_soltar_pulsar_soltar_con_las_dos_sueltas_descartadas_deja_el_boton_soltado() {
+        // Cola de 2: pulsación + relleno la llenan y la suelta se descarta. El worker se
+        // lleva lo encolado y se repite la jugada: las DOS sueltas se descartan y se funden
+        // en el único bit de Left de la máscara durable.
+        let (sink, rx, force) = sink_con_cola(2);
+        let mut encoladas = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(
+                sink.send_event(pulsacion_izquierda(true)),
+                SendOutcome::Sent
+            );
+            assert_eq!(
+                sink.send_event(InputEvent::PointerMotion { dx: 1, dy: 1 }),
+                SendOutcome::Sent
+            );
+            assert_eq!(
+                sink.send_event(pulsacion_izquierda(false)),
+                SendOutcome::Dropped
+            );
+            while let Ok(cmd) = rx.try_recv() {
+                encoladas.push(cmd);
+            }
+        }
+        let mascara = force.load(Ordering::SeqCst);
+        assert_eq!(mascara, button_bit(PointerButton::Left));
+
+        // El worker aplica la ráfaga entera (pulsar, mover, pulsar, mover) y recién con
+        // la cola drenada honra la máscara: son 5 pedidos, el último la suelta forzada.
+        let pedidos = correr_inyector_abierto(encoladas, 0, mascara, 5);
+
+        // Estado del botón al terminar de drenar (el canal sigue abierto: no hay suelta
+        // de salida que tape un botón trabado).
+        let apretado = pedidos.iter().fold(false, |estado, pedido| match pedido {
+            Pedido::Button { code, pressed } if *code == LEFT => *pressed,
+            _ => estado,
+        });
+        assert!(
+            !apretado,
+            "el botón no puede quedar trabado tras drenar la ráfaga: {pedidos:?}"
+        );
+        assert_eq!(pedidos.last(), Some(&boton(LEFT, false)));
+    }
+
+    #[test]
+    fn una_pulsacion_entregada_limpia_el_bit_de_la_suelta_descartada_del_mismo_boton() {
+        let (sink, rx, force) = sink_con_cola(1);
+        let izquierda = button_bit(PointerButton::Left);
+        let derecha = button_bit(PointerButton::Right);
+
+        // Una suelta descartada por cola llena deja el bit de Left (y otra el de Right).
+        assert_eq!(
+            sink.send_event(InputEvent::PointerMotion { dx: 1, dy: 1 }),
+            SendOutcome::Sent
+        );
+        assert_eq!(
+            sink.send_event(pulsacion_izquierda(false)),
+            SendOutcome::Dropped
+        );
+        assert_eq!(
+            sink.send_event(InputEvent::PointerButton {
+                button: PointerButton::Right,
+                pressed: false
+            }),
+            SendOutcome::Dropped
+        );
+        assert_eq!(force.load(Ordering::SeqCst), izquierda | derecha);
+
+        // Una pulsación descartada (cola llena) no toca la máscara: perderla no traba.
+        assert_eq!(
+            sink.send_event(pulsacion_izquierda(true)),
+            SendOutcome::Dropped
+        );
+        assert_eq!(force.load(Ordering::SeqCst), izquierda | derecha);
+
+        // Con lugar en la cola, la pulsación de Left se entrega: el botón vuelve a estar
+        // apretado a propósito, así que su bit se limpia —y sólo el suyo—.
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            sink.send_event(pulsacion_izquierda(true)),
+            SendOutcome::Sent
+        );
+        assert_eq!(
+            force.load(Ordering::SeqCst),
+            derecha,
+            "la pulsación entregada limpia el bit de Left y deja el de Right"
         );
     }
 

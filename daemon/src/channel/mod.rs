@@ -7559,6 +7559,9 @@ mod tests {
 
     #[tokio::test]
     async fn la_admision_descarta_el_evento_si_la_revocacion_gano_la_carrera() {
+        // Serializa con las pruebas que bajan la salud del watch (`MASTER_WATCH_HEALTHY`,
+        // global del proceso): el arrange común la sube y no debe pisar su ventana ciega.
+        let _env = ENV_LOCK.lock().await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
         // El gate se leyó concedido, pero antes de que el evento entre al candado la
         // revocación (cache cortado) ya aterrizó.
@@ -7584,6 +7587,9 @@ mod tests {
 
     #[tokio::test]
     async fn la_admision_relee_el_acceso_por_par_y_descarta_si_fue_revocado() {
+        // Serializa con las pruebas que bajan la salud del watch (`MASTER_WATCH_HEALTHY`,
+        // global del proceso): el arrange común la sube y no debe pisar su ventana ciega.
+        let _env = ENV_LOCK.lock().await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
         state
             .lock()
@@ -7599,6 +7605,9 @@ mod tests {
 
     #[tokio::test]
     async fn la_admision_descarta_el_press_de_una_sesion_ya_reemplazada() {
+        // Serializa con las pruebas que bajan la salud del watch (`MASTER_WATCH_HEALTHY`,
+        // global del proceso): el arrange común la sube y no debe pisar su ventana ciega.
+        let _env = ENV_LOCK.lock().await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
         // La sesión viva de `a` es la 1; el evento viene de la 2, que ya no es dueña.
         let res = admit_input_event(&state, "a", 2, boton_izquierdo(true)).await;
@@ -7612,6 +7621,9 @@ mod tests {
 
     #[tokio::test]
     async fn la_admision_de_una_sesion_inexistente_no_hace_nada() {
+        // Serializa con las pruebas que bajan la salud del watch (`MASTER_WATCH_HEALTHY`,
+        // global del proceso): el arrange común la sube y no debe pisar su ventana ciega.
+        let _env = ENV_LOCK.lock().await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
         let res = admit_input_event(&state, "fantasma", 1, boton_izquierdo(true)).await;
         assert!(matches!(res, InputAdmission::Done));
@@ -7912,6 +7924,9 @@ mod tests {
 
     #[tokio::test]
     async fn solo_se_olvida_el_inyector_muerto_de_la_generacion_que_fallo() {
+        // Serializa con las pruebas que bajan la salud del watch (`MASTER_WATCH_HEALTHY`,
+        // global del proceso): el arrange común la sube y no debe pisar su ventana ciega.
+        let _env = ENV_LOCK.lock().await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
 
         forget_dead_injector(&state, 2).await;
@@ -7940,6 +7955,9 @@ mod tests {
 
     #[tokio::test]
     async fn la_creacion_del_inyector_se_reserva_una_vez_y_el_fallo_frena_el_reintento() {
+        // Serializa con las pruebas que bajan la salud del watch (`MASTER_WATCH_HEALTHY`,
+        // global del proceso): el arrange común la sube y no debe pisar su ventana ciega.
+        let _env = ENV_LOCK.lock().await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
         sin_inyector(&state).await;
 
@@ -8055,6 +8073,226 @@ mod tests {
             "la señal de `input` debía cortar la sesión"
         );
         assert!(se_pidio_soltar(&release));
+        drop(bus);
+    }
+
+    // ── Compuerta de salud fail-closed del watch (`MASTER_WATCH_HEALTHY`) ─────────
+    //
+    // `MASTER_WATCH_HEALTHY` es un global del proceso y `watch_master_input_once` lo baja
+    // al entrar: toda prueba que lo toque o que spawnee el watch toma `ENV_LOCK`.
+
+    impl BusDePermisos {
+        /// Mata el `dbus-daemon`: la conexión del suscriptor se cae y su stream se cierra.
+        fn matar(&mut self) {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Espera (con techo, sin dormir) a que la compuerta de salud pase a `esperada`.
+    async fn esperar_salud(esperada: bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while MASTER_WATCH_HEALTHY.load(Ordering::SeqCst) != esperada {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn con_el_watch_ciego_no_se_inyecta_aunque_la_sesion_este_concedida() {
+        let _env = ENV_LOCK.lock().await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        // Control: sano, la admisión llega hasta el inyector (de prueba, sin hilo).
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+        let sano = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        assert!(matches!(sano, InputAdmission::InjectorDied(1)));
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("a")
+            .unwrap()
+            .held_buttons
+            .clear();
+
+        // Ciego: sin saber si el maestro sigue concediendo, no se inyecta ni se anota.
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let ciego = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(matches!(ciego, InputAdmission::Done), "no inyecta a ciegas");
+        assert!(
+            !tiene_boton_apretado(&*state.lock().await, "a"),
+            "un press ciego no se registra"
+        );
+        assert_eq!(
+            cache_de(&state, "a").await,
+            Some(true),
+            "es un overlay transitorio: no muta el cache de la sesión"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_grant_nuevo_no_se_asienta_con_el_watch_ciego() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("grant-ciego");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, release) = state_con_dos_pares(None).await;
+        let epoca = MASTER_INPUT_EPOCH.load(Ordering::SeqCst);
+
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Allowed,
+            epoca,
+        )
+        .await;
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert_eq!(
+            verdict, None,
+            "ciego: el `Allowed` se trata como no disponible"
+        );
+        assert_eq!(cache_de(&state, "a").await, None);
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Unset,
+            "no persiste el grant"
+        );
+        assert!(
+            !state
+                .lock()
+                .await
+                .channel
+                .as_ref()
+                .unwrap()
+                .input_injector_creating,
+            "no abre el inyector"
+        );
+        assert!(!se_pidio_soltar(&release));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn sin_el_servicio_de_permisos_el_watch_falla_y_queda_ciego() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(None).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        // Había salud de una vuelta anterior: al entrar se vuelve a ciego.
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        let res = watch_master_input_once(&state).await;
+
+        assert!(res.is_err(), "sin servicio no se puede suscribir");
+        assert!(
+            !MASTER_WATCH_HEALTHY.load(Ordering::SeqCst),
+            "un corte antes de suscribir y reconciliar deja la salud en falso"
+        );
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn el_watch_se_declara_sano_solo_despues_de_reconciliar() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(false)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+
+        let sano = esperar_salud(true).await;
+        // En cuanto se ve sano, el reconcile ya cortó la sesión: lo contrario sería
+        // declarar la salud antes de reconciliar.
+        let cache = cache_de(&state, "a").await;
+        let soltar = se_pidio_soltar(&release);
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(
+            sano,
+            "tras suscribir y reconciliar el watch se declara sano"
+        );
+        assert_eq!(
+            cache,
+            Some(false),
+            "la salud no puede verse antes de que el reconcile haya cortado la sesión"
+        );
+        assert!(soltar, "y el reconcile ya pidió soltar los botones");
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn al_cerrarse_el_stream_del_watch_vuelve_a_quedar_ciego() {
+        let _env = ENV_LOCK.lock().await;
+        let mut bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        assert!(esperar_salud(true).await, "primero se declara sano");
+
+        // Cae el bus: el stream de señales se cierra y la vuelta termina.
+        bus.matar();
+        let termino = tokio::time::timeout(Duration::from_secs(10), watcher).await;
+
+        let sano = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+        assert!(
+            termino.is_ok(),
+            "al caer el bus la vuelta del watch termina"
+        );
+        assert!(!sano, "sin suscripción viva no hay salud");
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn una_revocacion_perdida_durante_la_caida_se_corta_al_recuperar_el_watch() {
+        // Regresión del hallazgo de CodeRabbit: el maestro se revocó mientras el watch
+        // estaba caído (la señal de D-Bus no es durable y se perdió).
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(false)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+
+        // Caído: la sesión sigue en `Some(true)` pero no se inyecta.
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let durante = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        assert!(matches!(durante, InputAdmission::Done), "caído no inyecta");
+        assert_eq!(cache_de(&state, "a").await, Some(true));
+        assert!(!se_pidio_soltar(&release));
+
+        // Se recupera el watch: suscribe y reconcilia contra el maestro, ahora denegado.
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let sano = esperar_salud(true).await;
+        let cache = cache_de(&state, "a").await;
+        let soltar = se_pidio_soltar(&release);
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(sano);
+        assert_eq!(
+            cache,
+            Some(false),
+            "la revocación perdida se corta al recuperar"
+        );
+        assert!(soltar, "y se pidió soltar los botones");
         drop(bus);
     }
 }
