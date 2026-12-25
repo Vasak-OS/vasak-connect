@@ -2459,11 +2459,16 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
                     Some(None) => {
                         MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
                     }
-                    // Dueño → `Some`: el servicio volvió o fue reemplazado. Reconciliar como
-                    // en el arranque (una revocación caída mientras no estaba se perdió) y
+                    // Dueño → `Some`: el servicio volvió o fue reemplazado. Un reemplazo
+                    // directo (otro dueño toma el nombre con `ReplaceExisting`) llega como
+                    // `Some(nuevo)` SIN un `None` previo, así que la salud seguiría en `true`:
+                    // hay que bajarla ANTES de reconciliar, o durante la consulta (que puede
+                    // tardar) una sesión con un grant previo seguiría admitiendo. Reconciliar
+                    // como en el arranque (una revocación caída mientras no estaba se perdió) y
                     // recién entonces re-sanar. Nunca `store(true)` antes de reconciliar: se
                     // mantiene el orden fail-closed.
                     Some(Some(_)) => {
+                        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
                         apply_master_input_revocation(state).await;
                         MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
                     }
