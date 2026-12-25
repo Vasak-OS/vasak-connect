@@ -353,14 +353,28 @@ impl ScreencastBridge {
     /// aunque el helper ya no estaba».
     pub async fn confirm_still_running(&mut self, id: &str) -> StartupCheck {
         let dead = match self.running.as_mut() {
-            Some(running) if running.id == id => matches!(running.child.try_wait(), Ok(Some(_))),
+            Some(running) if running.id == id => match running.child.try_wait() {
+                // Salió solo (un exec que falla, un helper que muere apenas arranca).
+                Ok(Some(_)) => {
+                    warn!(%id, "segunda pantalla: el helper de captura murió apenas arrancó");
+                    true
+                }
+                // Sigue vivo: el arranque llegó a producir un proceso corriendo.
+                Ok(None) => false,
+                // No se pudo consultar el estado del helper: se trata como no-vivo y se
+                // corta, igual que `reap`. Reportarlo `Alive` dejaría el arranque como
+                // bueno con un estado desconocido.
+                Err(err) => {
+                    warn!(%id, %err, "segunda pantalla: no se pudo consultar el helper de captura al arrancar, se corta");
+                    true
+                }
+            },
             // Ya no hay flujo de este `id` (el recolector o un corte concurrente lo
             // quitó y ya limpió): el arranque no quedó activo, y no hay teardown que
             // repetir.
             _ => return StartupCheck::Gone,
         };
         if dead {
-            warn!(%id, "segunda pantalla: el helper de captura murió apenas arrancó");
             // `running` sigue presente (no hubo `await` desde que se comprobó), así
             // que `stop` devuelve `Some`; aun así, si no hubiera nada que cortar, es
             // un `Gone`.
@@ -829,6 +843,76 @@ mod tests {
         ));
         assert!(bridge.is_active());
         bridge.stop().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    /// Fuerza que `try_wait()` devuelva `Err` sobre un hijo real: se junta el proceso
+    /// por fuera (`waitpid`), así que el `waitpid` posterior de `try_wait` falla con
+    /// `ECHILD`. Es determinista y no toca producción.
+    fn reap_helper_behind_the_bridges_back(bridge: &ScreencastBridge) {
+        let pid = bridge
+            .running
+            .as_ref()
+            .and_then(|r| r.child.id())
+            .expect("el helper tiene pid") as libc::pid_t;
+        // El helper es `sleep`: se lo mata y se lo junta acá, sin que el puente se entere.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        }
+    }
+
+    #[tokio::test]
+    async fn si_no_se_puede_consultar_al_helper_al_confirmar_el_arranque_no_se_da_por_vivo() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper(&dir, "exec sleep 30"),
+        );
+        let mut bridge = ScreencastBridge::default();
+        bridge.start(params("pixel", "s1")).unwrap();
+        reap_helper_behind_the_bridges_back(&bridge);
+        // Comprobación de la premisa: `try_wait` falla de verdad sobre este hijo.
+        assert!(
+            bridge.running.as_mut().unwrap().child.try_wait().is_err(),
+            "la prueba necesita que try_wait devuelva Err"
+        );
+
+        let check = bridge.confirm_still_running("s1").await;
+
+        assert!(
+            !matches!(check, StartupCheck::Alive),
+            "un estado desconocido del helper no puede confirmar el arranque"
+        );
+        match check {
+            StartupCheck::Died(stopped) => {
+                assert_eq!(
+                    (stopped.id.as_str(), stopped.output.as_str()),
+                    ("s1", "HEADLESS-1")
+                );
+            }
+            _ => panic!("debía cortarse el flujo y devolver lo de la limpieza (Died)"),
+        }
+        assert!(!bridge.is_active(), "el flujo debía cortarse como en reap");
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[tokio::test]
+    async fn si_no_se_puede_consultar_al_helper_reap_tambien_corta() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper(&dir, "exec sleep 30"),
+        );
+        let mut bridge = ScreencastBridge::default();
+        bridge.start(params("pixel", "s1")).unwrap();
+        reap_helper_behind_the_bridges_back(&bridge);
+
+        assert!(bridge.reap().await.is_some(), "reap corta ante un Err");
+        assert!(!bridge.is_active());
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 

@@ -3043,8 +3043,17 @@ async fn offer_and_serve_screencast(
     // pareado y que sea la misma sesión: entre el chequeo del permiso y acá pudo
     // desparearse o entrar un reemplazo. Si ya no está, se corta sin spawnear: el
     // puerto se suelta y el llamador limpia el helper y la salida.
-    {
-        let guard = state.lock().await;
+    //
+    // El anuncio, el `spawn` de la tarea que sirve y el `attach_serve_task` van bajo
+    // **el mismo candado**: son atómicos frente al estado. Así se cierra la ventana
+    // spawn→attach en la que un `Unpair` o un corte concurrente tomaba el `running`
+    // con `serve_task` todavía en `None` —sin abortar la tarea, que seguía sirviendo
+    // marcos en búfer y podía pisar un teardown ya empezado—. Con la tarea referenciada
+    // antes de soltar el candado, cualquier corte posterior la aborta por `stop`. La
+    // tarea que sirve hace primero `accept()` (red), que no toma este candado, así que
+    // spawnearla con el guard tomado no la bloquea ni genera deadlock.
+    let orphan = {
+        let mut guard = state.lock().await;
         let ch = guard.channel.as_ref().ok_or("el canal no está activo")?;
         let session = ch
             .sessions
@@ -3062,33 +3071,25 @@ async fn offer_and_serve_screencast(
         {
             return Err("no se pudo avisar al par de la segunda pantalla".into());
         }
-    }
 
-    let handle = tokio::spawn(serve_screencast(
-        stdout,
-        listener,
-        acceptor,
-        expected_fingerprint,
-        device_id.to_string(),
-        id.to_string(),
-        state.clone(),
-        connection.clone(),
-    ));
-    // Guardar la tarea en el puente para poder abortarla al cortar: si no, un corte
-    // la dejaría colgada en `accept()` reteniendo el puerto hasta su timeout.
-    //
-    // El `spawn` y el `attach` no son atómicos. Si un corte concurrente cae **entre**
-    // los dos, toma el `running` (con `serve_task` todavía en `None`), así que no
-    // aborta esta tarea; y si el flujo ya es de otro `id`, tampoco es de este
-    // `running`. En cualquiera de esos casos `attach_serve_task` no la guarda y la
-    // **devuelve**: se aborta acá mismo, cerrando la ventana spawn→attach en vez de
-    // dejarla huérfana en `accept()` hasta su timeout.
-    if let Some(orphan) = state
-        .lock()
-        .await
-        .second_screen
-        .attach_serve_task(id, handle)
-    {
+        let handle = tokio::spawn(serve_screencast(
+            stdout,
+            listener,
+            acceptor,
+            expected_fingerprint,
+            device_id.to_string(),
+            id.to_string(),
+            state.clone(),
+            connection.clone(),
+        ));
+        // Guardar la tarea en el puente bajo el mismo candado que el `spawn`: si no, un
+        // corte la dejaría colgada en `accept()` reteniendo el puerto hasta su timeout.
+        guard.second_screen.attach_serve_task(id, handle)
+    };
+    // Chequeo defensivo: con el `spawn` y el `attach` bajo el mismo candado la rama
+    // huérfana queda inalcanzable (el `running` no pudo cambiar entremedio). Si aun así
+    // la tarea no quedó guardada, se aborta acá para no dejarla colgada en `accept()`.
+    if let Some(orphan) = orphan {
         orphan.abort();
     }
     Ok(())
@@ -4869,6 +4870,151 @@ mod tests {
             "la tarea huérfana debía abortarse y soltar el puerto {port}"
         );
         let _ = helper.kill().await;
+    }
+
+    /// Espera a que el puerto del flujo (el de la oferta) se pueda volver a abrir: señal
+    /// de que la tarea que lo servía se abortó y soltó su listener. Cede el turno al
+    /// ejecutor en vez de dormir.
+    async fn port_gets_released(port: u16) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if TcpListener::bind(("0.0.0.0", port)).await.is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    fn offered_port(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> u16 {
+        loop {
+            if let Outbound::Send(Message::ScreencastOffer { payload_port, .. }) =
+                rx.try_recv().expect("se encola la oferta")
+            {
+                break payload_port;
+            }
+        }
+    }
+
+    // Invariante de la oferta con el flujo activo: tras `offer_and_serve_screencast` la
+    // tarea que sirve queda guardada en el puente (spawn y attach bajo el mismo candado),
+    // así que un corte posterior la aborta por `stop` y suelta el puerto. Si no
+    // estuviera guardada, quedaría colgada en `accept()` reteniendo el puerto.
+    //
+    // No hay rojo determinista sin el arreglo: la ventana spawn→attach sólo se ve por
+    // timing, y el chequeo defensivo posterior abortaba la tarea huérfana, de modo que el
+    // efecto observable final era el mismo. Esta prueba fija el invariante observable.
+    #[tokio::test]
+    async fn tras_ofrecer_la_pantalla_la_tarea_que_sirve_queda_guardada_y_el_corte_la_aborta() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
+        start_bridge(&mut *state.lock().await, 7);
+        let mut helper = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("lanza sleep");
+        let stdout = helper.stdout.take().unwrap();
+
+        offer_and_serve_screencast(&state, &connection, "par", 7, "s1", String::new(), stdout)
+            .await
+            .expect("la oferta sale");
+        let port = offered_port(&mut rx);
+        assert!(
+            TcpListener::bind(("0.0.0.0", port)).await.is_err(),
+            "mientras el flujo está activo la tarea sigue sirviendo en el puerto"
+        );
+
+        state.lock().await.second_screen.stop().await;
+
+        assert!(
+            port_gets_released(port).await,
+            "el corte debía abortar la tarea guardada y soltar el puerto {port}"
+        );
+        let _ = helper.kill().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    // La carrera real: un corte concurrente (como un `Unpair`) está esperando el candado
+    // mientras la oferta spawnea la tarea. Con spawn y attach bajo el mismo candado, el
+    // corte ya encuentra la tarea guardada. Se encola al cortador detrás de la oferta y,
+    // sea cual sea el orden en que el ejecutor los programe, el resultado debe ser el
+    // mismo: flujo cortado y puerto liberado, sin tarea colgada.
+    #[tokio::test]
+    async fn un_corte_concurrente_a_la_oferta_no_deja_la_tarea_que_sirve_colgada() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
+        start_bridge(&mut *state.lock().await, 7);
+        let mut helper = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("lanza sleep");
+        let stdout = helper.stdout.take().unwrap();
+
+        // Se retiene el candado para que la oferta y el cortador queden encolados.
+        let held = state.lock().await;
+        let offer = {
+            let (state, connection) = (state.clone(), connection.clone());
+            tokio::spawn(async move {
+                offer_and_serve_screencast(
+                    &state,
+                    &connection,
+                    "par",
+                    7,
+                    "s1",
+                    String::new(),
+                    stdout,
+                )
+                .await
+            })
+        };
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let cutter = {
+            let state = state.clone();
+            tokio::spawn(async move { state.lock().await.second_screen.stop().await.is_some() })
+        };
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+
+        offer
+            .await
+            .unwrap()
+            .expect("la oferta sale aunque haya un corte detrás");
+        assert!(cutter.await.unwrap(), "el corte encontró el flujo activo");
+        let port = offered_port(&mut rx);
+        assert!(
+            !state.lock().await.second_screen.is_active(),
+            "el flujo quedó cortado"
+        );
+        assert!(
+            port_gets_released(port).await,
+            "la tarea que sirve no debe quedar colgada reteniendo el puerto {port}"
+        );
+        let _ = helper.kill().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
     #[tokio::test]
