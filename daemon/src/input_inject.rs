@@ -252,21 +252,42 @@ impl InjectorSink {
     /// registra en la máscara durable [`InjectorSink::force_release`] para que el
     /// hilo la honre igual; perderla dejaría el botón trabado.
     pub fn send_event(&self, event: InputEvent) -> SendOutcome {
-        // El bit de la suelta se calcula **antes** de mover el evento a la cola, para
-        // registrarlo si el envío se descarta.
-        let dropped_release_bit = match &event {
+        // Los bits del botón se calculan **antes** de mover el evento a la cola: el de la
+        // suelta para registrarlo si el envío se descarta, el de la pulsación para
+        // limpiarlo si el envío entra.
+        let (dropped_release_bit, delivered_press_bit) = match &event {
             InputEvent::PointerButton {
                 button,
                 pressed: false,
-            } => Some(button_bit(*button)),
-            _ => None,
+            } => (Some(button_bit(*button)), None),
+            InputEvent::PointerButton {
+                button,
+                pressed: true,
+            } => (None, Some(button_bit(*button))),
+            _ => (None, None),
         };
         let epoch = self.release_epoch.load(Ordering::SeqCst);
         let outcome = classify_try_send(self.events.try_send(InjectorCmd::Event { event, epoch }));
-        if outcome == SendOutcome::Dropped {
-            if let Some(bit) = dropped_release_bit {
-                self.force_release.fetch_or(bit, Ordering::SeqCst);
+        match outcome {
+            // Una SUELTA descartada dejaría el botón trabado: se registra en la máscara
+            // durable para honrarla igual. Una pulsación descartada no toca nada (perderla
+            // no traba).
+            SendOutcome::Dropped => {
+                if let Some(bit) = dropped_release_bit {
+                    self.force_release.fetch_or(bit, Ordering::SeqCst);
+                }
             }
+            // Una PULSACIÓN entregada supera a una suelta descartada previa del mismo
+            // botón: el botón vuelve a estar apretado a propósito, así que se limpia su bit
+            // de la máscara durable. Si no se limpiara, la reconciliación al drenar soltaría
+            // un botón que el par dejó apretado. Una suelta posterior que se descarte volverá
+            // a setear el bit.
+            SendOutcome::Sent => {
+                if let Some(bit) = delivered_press_bit {
+                    self.force_release.fetch_and(!bit, Ordering::SeqCst);
+                }
+            }
+            SendOutcome::InjectorGone => {}
         }
         outcome
     }
@@ -567,6 +588,94 @@ fn handle_forced_releases(
     false
 }
 
+/// Aplica un comando sobre el puntero virtual. Devuelve `true` si el hilo tiene que
+/// terminar (se cayó la conexión con el compositor al soltar o al vaciar).
+///
+/// La **suelta explícita** (orden [`InjectorCmd::ReleaseAll`] o bandera durable, cuyo
+/// despertador se perdió por cola llena) es inmediata, por comando: una revocación no
+/// puede esperar al drenado de la cola. Las sueltas **forzadas** por descarte
+/// ([`InjectorSink::force_release`]), en cambio, las reconcilia el bucle al drenar, no
+/// acá: ver [`run_injector`].
+fn process_command(
+    cmd: InjectorCmd,
+    pointer: &ZwlrVirtualPointerV1,
+    pressed: &mut PressedButtons,
+    connection: &Connection,
+    release_flag: &AtomicBool,
+    release_epoch: &AtomicU64,
+    time: u32,
+) -> bool {
+    // Suelta explícita: la orden llegó, o la bandera durable quedó puesta (su
+    // despertador se perdió por cola llena). En cualquier caso se suelta todo ya.
+    let flag_was_set = release_flag.swap(false, Ordering::SeqCst);
+    let cmd_is_release = matches!(cmd, InjectorCmd::ReleaseAll);
+    if handle_release_all(
+        flag_was_set,
+        cmd_is_release,
+        pointer,
+        pressed,
+        connection,
+        time,
+    ) {
+        return true;
+    }
+
+    let (event, epoch) = match cmd {
+        InjectorCmd::Event { event, epoch } => (event, epoch),
+        // Ya se soltó todo arriba; el despertador no trae evento propio.
+        InjectorCmd::ReleaseAll => return false,
+    };
+
+    match event {
+        InputEvent::PointerMotion { dx, dy } => {
+            pointer.motion(time, clamp_delta(dx) as f64, clamp_delta(dy) as f64);
+            pointer.frame();
+        }
+        InputEvent::PointerButton {
+            button,
+            pressed: is_down,
+        } => {
+            let code = linux_button_code(button);
+            // Descartar una PULSACIÓN obsoleta: encolada antes de una frontera de
+            // suelta (una revocación movió la época). Reaplicarla volvería a apretar
+            // el botón después de haberlo soltado. Una SUELTA siempre se aplica: no
+            // puede dejar un botón trabado.
+            if is_down && epoch < release_epoch.load(Ordering::SeqCst) {
+                return false;
+            }
+            pressed.apply(code, is_down);
+            let state = if is_down {
+                wl_pointer::ButtonState::Pressed
+            } else {
+                wl_pointer::ButtonState::Released
+            };
+            pointer.button(time, code, state);
+            pointer.frame();
+        }
+        InputEvent::PointerScroll { dx, dy } => {
+            let (dx, dy) = (clamp_delta(dx), clamp_delta(dy));
+            if dy != 0 {
+                pointer.axis(time, wl_pointer::Axis::VerticalScroll, axis_value(dy));
+            }
+            if dx != 0 {
+                pointer.axis(time, wl_pointer::Axis::HorizontalScroll, axis_value(dx));
+            }
+            pointer.frame();
+        }
+        // Segundo corte: el teclado necesita subir un keymap xkb. El contrato
+        // ya transporta estos eventos; el inyector todavía no los aplica.
+        InputEvent::Key { .. } | InputEvent::Text { .. } => {
+            debug!("inyección de teclado todavía no implementada: se descarta");
+            return false;
+        }
+    }
+    if let Err(err) = flush_retrying(connection) {
+        debug!(error = %err, "se cayó la conexión con el compositor: termina la inyección");
+        return true;
+    }
+    false
+}
+
 /// El bucle del hilo de inyección: recibe órdenes y las aplica sobre el puntero
 /// virtual hasta que se cierra el canal (se soltó el inyector) o el compositor se
 /// cae. Posee la conexión, la cola y el puntero para que vivan lo que vive el hilo.
@@ -604,85 +713,54 @@ fn run_injector(
     // eterno en el compositor.
     let mut pressed_buttons = PressedButtons::default();
 
-    while let Ok(cmd) = rx.recv() {
-        let time = now(&start);
+    // El bucle drena la cola antes de reconciliar las sueltas forzadas: una ráfaga de
+    // eventos se aplica entera y recién cuando la cola queda vacía se honra
+    // `force_release` contra el estado final. Así la máscara (un bit por botón) nunca
+    // suelta "temprano" contra una pulsación intermedia de la misma ráfaga —el caso en
+    // que `pulsar, soltar, pulsar, soltar` con las dos sueltas descartadas funde ambas en
+    // un bit y, honrando al tope de cada iteración, soltaba la primera pulsación y limpiaba
+    // el bit antes de que llegara la segunda, dejando el botón trabado—.
+    // Bloquear por el próximo comando. Si el canal se cerró (se soltó el inyector), el
+    // `while let` corta y se sale a la suelta final como hasta ahora.
+    'main: while let Ok(mut cmd) = rx.recv() {
+        // Drenar: aplicar todo lo disponible ahora mismo. La suelta explícita (orden
+        // ReleaseAll o bandera durable) sigue siendo inmediata, por comando, dentro de
+        // `process_command`: una revocación no espera al drenado.
+        let channel_open = loop {
+            let time = now(&start);
+            if process_command(
+                cmd,
+                &pointer,
+                &mut pressed_buttons,
+                &connection,
+                &release_flag,
+                &release_epoch,
+                time,
+            ) {
+                break 'main;
+            }
+            cmd = match rx.try_recv() {
+                Ok(next) => next,
+                // Cola vacía: queda drenada, se reconcilia abajo y se vuelve a bloquear.
+                Err(std::sync::mpsc::TryRecvError::Empty) => break true,
+                // El canal se cerró: se reconcilia abajo y se sale a la suelta final.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
+            };
+        };
 
-        // Suelta explícita: la orden llegó, o la bandera durable quedó puesta
-        // (su despertador se perdió por cola llena). En cualquier caso se suelta
-        // todo ya, sin esperar a que muera el hilo.
-        let flag_was_set = release_flag.swap(false, Ordering::SeqCst);
-        let cmd_is_release = matches!(cmd, InjectorCmd::ReleaseAll);
-        if handle_release_all(
-            flag_was_set,
-            cmd_is_release,
-            &pointer,
-            &mut pressed_buttons,
-            &connection,
-            time,
-        ) {
-            break;
-        }
-
-        // Honra las sueltas que la cola llena descartó (máscara durable): ver
-        // `handle_forced_releases`.
+        // Cola drenada: recién ahora honrar las sueltas que la cola llena descartó
+        // (máscara durable). El bit refleja el estado final tras todas las transiciones
+        // encoladas, así que el worker nunca suelta contra una pulsación intermedia.
         if handle_forced_releases(
             &pointer,
             &mut pressed_buttons,
             &force_release,
             &connection,
-            time,
+            now(&start),
         ) {
             break;
         }
-
-        let (event, epoch) = match cmd {
-            InjectorCmd::Event { event, epoch } => (event, epoch),
-            // Ya se soltó todo arriba; el despertador no trae evento propio.
-            InjectorCmd::ReleaseAll => continue,
-        };
-
-        match event {
-            InputEvent::PointerMotion { dx, dy } => {
-                pointer.motion(time, clamp_delta(dx) as f64, clamp_delta(dy) as f64);
-                pointer.frame();
-            }
-            InputEvent::PointerButton { button, pressed } => {
-                let code = linux_button_code(button);
-                // Descartar una PULSACIÓN obsoleta: encolada antes de una frontera de
-                // suelta (una revocación movió la época). Reaplicarla volvería a apretar
-                // el botón después de haberlo soltado. Una SUELTA siempre se aplica: no
-                // puede dejar un botón trabado.
-                if pressed && epoch < release_epoch.load(Ordering::SeqCst) {
-                    continue;
-                }
-                pressed_buttons.apply(code, pressed);
-                let state = if pressed {
-                    wl_pointer::ButtonState::Pressed
-                } else {
-                    wl_pointer::ButtonState::Released
-                };
-                pointer.button(time, code, state);
-                pointer.frame();
-            }
-            InputEvent::PointerScroll { dx, dy } => {
-                let (dx, dy) = (clamp_delta(dx), clamp_delta(dy));
-                if dy != 0 {
-                    pointer.axis(time, wl_pointer::Axis::VerticalScroll, axis_value(dy));
-                }
-                if dx != 0 {
-                    pointer.axis(time, wl_pointer::Axis::HorizontalScroll, axis_value(dx));
-                }
-                pointer.frame();
-            }
-            // Segundo corte: el teclado necesita subir un keymap xkb. El contrato
-            // ya transporta estos eventos; el inyector todavía no los aplica.
-            InputEvent::Key { .. } | InputEvent::Text { .. } => {
-                debug!("inyección de teclado todavía no implementada: se descarta");
-                continue;
-            }
-        }
-        if let Err(err) = flush_retrying(&connection) {
-            debug!(error = %err, "se cayó la conexión con el compositor: termina la inyección");
+        if !channel_open {
             break;
         }
     }
@@ -1110,11 +1188,13 @@ mod tests {
 
     #[test]
     fn la_suelta_forzada_de_un_press_que_aun_no_aterrizo_se_honra_cuando_llega() {
-        // La máscara trae el bit de Left antes de que el press llegue al hilo: la
-        // primera iteración no puede soltar nada (no hay botón apretado) y tampoco
-        // puede olvidar el bit; al llegar el siguiente evento, ya apretado, se suelta.
-        // También viene el bit de Right, cuyo press nunca llega: ése tiene que seguir
-        // pendiente al final, no limpiarse junto con el de Left.
+        // La máscara trae el bit de Left antes de que el press llegue al hilo: el worker
+        // drena la ráfaga (press + movimiento) y recién con la cola vacía reconcilia
+        // `force_release` contra el estado final, soltando Left ya apretado. Por eso la
+        // suelta forzada cae al final de la ráfaga, después del movimiento (antes, cuando
+        // se honraba al tope de cada iteración, iba antes del movimiento). También viene el
+        // bit de Right, cuyo press nunca llega: ése tiene que seguir pendiente al final, no
+        // limpiarse junto con el de Left.
         let (pedidos, mascara) = correr_inyector(
             vec![evento_boton(PointerButton::Left, true, 0), evento_motion(0)],
             0,
@@ -1122,8 +1202,8 @@ mod tests {
         );
         assert_eq!(
             pedidos,
-            vec![boton(LEFT, true), boton(LEFT, false), Pedido::Motion],
-            "la suelta forzada va antes del movimiento, no queda para la salida"
+            vec![boton(LEFT, true), Pedido::Motion, boton(LEFT, false)],
+            "la suelta forzada se reconcilia al drenar la cola, al final de la ráfaga"
         );
         assert_eq!(
             mascara,
