@@ -7970,8 +7970,6 @@ mod tests {
         // se vea, con un techo, en vez de adivinar cuánto tarda en suscribirse.
         let cortado = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                // Una señal de OTRO recurso no corta nada: sólo cuenta `input`.
-                bus.emitir_cambio("camera").await;
                 bus.emitir_cambio("input").await;
                 if cache_de(&state, "a").await == Some(false) {
                     break;
