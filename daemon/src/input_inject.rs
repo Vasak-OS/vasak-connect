@@ -873,4 +873,360 @@ mod tests {
         assert!(release.load(Ordering::SeqCst));
         assert!(matches!(rx.try_recv(), Ok(InjectorCmd::ReleaseAll)));
     }
+    // ── Inyector contra un compositor de mentira ─────────────────────────────
+    //
+    // No hay compositor en las pruebas, pero el cliente Wayland habla por un socket:
+    // se le da un `UnixStream` a medias y se lee del otro extremo lo que el inyector
+    // escribió. Los pedidos del puntero virtual (`button`, `motion`) se reconocen por
+    // el id del objeto y el opcode del cable, sin servidor.
+
+    /// Opcodes de `zwlr_virtual_pointer_v1` que importan acá.
+    const OP_MOTION: u16 = 0;
+    const OP_BUTTON: u16 = 2;
+
+    /// Lo que el inyector le pidió al compositor, en orden.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Pedido {
+        Motion,
+        Button { code: u32, pressed: bool },
+    }
+
+    struct BancoWayland {
+        connection: Connection,
+        queue: EventQueue<Globals>,
+        pointer: ZwlrVirtualPointerV1,
+        peer: std::os::unix::net::UnixStream,
+    }
+
+    /// Una conexión sobre un socket pareado, con un puntero virtual ya creado **del
+    /// lado del cliente** (el `bind` del registro no espera respuesta del servidor).
+    fn banco_wayland(sndbuf: Option<libc::c_int>) -> BancoWayland {
+        use wayland_client::Proxy;
+        let (cliente, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        if let Some(bytes) = sndbuf {
+            // SAFETY: `setsockopt` sobre un fd vivo con un `c_int` en la pila.
+            unsafe {
+                libc::setsockopt(
+                    cliente.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    &bytes as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let connection = Connection::from_socket(cliente).unwrap();
+        let queue: EventQueue<Globals> = connection.new_event_queue();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let manager: ZwlrVirtualPointerManagerV1 = registry.bind(1, 2, &handle, ());
+        let pointer = manager.create_virtual_pointer(None, &handle, ());
+        assert!(pointer.id().protocol_id() > 1);
+        connection.flush().unwrap();
+        BancoWayland {
+            connection,
+            queue,
+            pointer,
+            peer,
+        }
+    }
+
+    /// Decodifica lo escrito por el cliente y se queda con los pedidos del puntero.
+    fn leer_pedidos(peer: &mut std::os::unix::net::UnixStream, pointer_id: u32) -> Vec<Pedido> {
+        use std::io::Read;
+        peer.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let _ = peer.read_to_end(&mut bytes);
+        let mut pedidos = Vec::new();
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let id = u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap());
+            let cabecera = u32::from_ne_bytes(bytes[i + 4..i + 8].try_into().unwrap());
+            let (size, opcode) = ((cabecera >> 16) as usize, (cabecera & 0xffff) as u16);
+            assert!(size >= 8 && i + size <= bytes.len(), "mensaje truncado");
+            if id == pointer_id {
+                let palabra = |n: usize| {
+                    u32::from_ne_bytes(bytes[i + 8 + 4 * n..i + 12 + 4 * n].try_into().unwrap())
+                };
+                match opcode {
+                    OP_MOTION => pedidos.push(Pedido::Motion),
+                    OP_BUTTON => pedidos.push(Pedido::Button {
+                        code: palabra(1),
+                        pressed: palabra(2) == 1,
+                    }),
+                    _ => {}
+                }
+            }
+            i += size;
+        }
+        pedidos
+    }
+
+    /// Corre `run_injector` de verdad sobre el banco, le manda `cmds` y devuelve lo
+    /// que escribió, una vez que el hilo terminó (al soltar el extremo de envío).
+    fn correr_inyector(
+        cmds: Vec<InjectorCmd>,
+        release_epoch: u64,
+        force_release: u8,
+    ) -> (Vec<Pedido>, u8) {
+        use wayland_client::Proxy;
+        let banco = banco_wayland(None);
+        let pointer_id = banco.pointer.id().protocol_id();
+        let mut peer = banco.peer;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<InjectorCmd>(64);
+        for cmd in cmds {
+            tx.send(cmd).unwrap();
+        }
+        drop(tx);
+        let force = Arc::new(AtomicU8::new(force_release));
+        run_injector(
+            banco.connection,
+            banco.queue,
+            banco.pointer,
+            rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(release_epoch)),
+            force.clone(),
+        );
+        (
+            leer_pedidos(&mut peer, pointer_id),
+            force.load(Ordering::SeqCst),
+        )
+    }
+
+    fn evento_boton(button: PointerButton, pressed: bool, epoch: u64) -> InjectorCmd {
+        InjectorCmd::Event {
+            event: InputEvent::PointerButton { button, pressed },
+            epoch,
+        }
+    }
+
+    fn evento_motion(epoch: u64) -> InjectorCmd {
+        InjectorCmd::Event {
+            event: InputEvent::PointerMotion { dx: 1, dy: 1 },
+            epoch,
+        }
+    }
+
+    const LEFT: u32 = 0x110;
+
+    fn boton(code: u32, pressed: bool) -> Pedido {
+        Pedido::Button { code, pressed }
+    }
+
+    #[test]
+    fn una_pulsacion_anterior_a_la_revocacion_se_descarta_y_no_vuelve_a_apretar() {
+        // La época vigente es 1; la pulsación se encoló con la 0, antes de la revocación.
+        let (pedidos, _) = correr_inyector(
+            vec![evento_boton(PointerButton::Left, true, 0), evento_motion(1)],
+            1,
+            0,
+        );
+        assert_eq!(pedidos, vec![Pedido::Motion]);
+    }
+
+    #[test]
+    fn un_click_sin_revocacion_se_aplica_completo() {
+        let (pedidos, _) = correr_inyector(
+            vec![
+                evento_boton(PointerButton::Left, true, 1),
+                evento_boton(PointerButton::Left, false, 1),
+                evento_motion(1),
+            ],
+            1,
+            0,
+        );
+        assert_eq!(
+            pedidos,
+            vec![boton(LEFT, true), boton(LEFT, false), Pedido::Motion]
+        );
+    }
+
+    #[test]
+    fn una_suelta_con_epoca_vieja_siempre_se_aplica_para_no_dejar_el_boton_trabado() {
+        // El movimiento final fija el orden: si la suelta se descartara, la soltaría
+        // recién la limpieza de salida, **después** del movimiento.
+        let (pedidos, _) = correr_inyector(
+            vec![
+                evento_boton(PointerButton::Left, true, 1),
+                evento_boton(PointerButton::Left, false, 0),
+                evento_motion(1),
+            ],
+            1,
+            0,
+        );
+        assert_eq!(
+            pedidos,
+            vec![boton(LEFT, true), boton(LEFT, false), Pedido::Motion]
+        );
+    }
+
+    #[test]
+    fn la_suelta_forzada_de_un_press_que_aun_no_aterrizo_se_honra_cuando_llega() {
+        // La máscara trae el bit de Left antes de que el press llegue al hilo: la
+        // primera iteración no puede soltar nada (no hay botón apretado) y tampoco
+        // puede olvidar el bit; al llegar el siguiente evento, ya apretado, se suelta.
+        let (pedidos, mascara) = correr_inyector(
+            vec![evento_boton(PointerButton::Left, true, 0), evento_motion(0)],
+            0,
+            button_bit(PointerButton::Left),
+        );
+        assert_eq!(
+            pedidos,
+            vec![boton(LEFT, true), boton(LEFT, false), Pedido::Motion],
+            "la suelta forzada va antes del movimiento, no queda para la salida"
+        );
+        assert_eq!(mascara, 0, "el bit se limpia sólo cuando se honró");
+    }
+
+    #[test]
+    fn release_forced_devuelve_solo_los_botones_que_de_verdad_solto() {
+        use wayland_client::Proxy;
+        let banco = banco_wayland(None);
+        let pointer_id = banco.pointer.id().protocol_id();
+        let mut peer = banco.peer;
+        let mut pressed = PressedButtons::default();
+        pressed.apply(linux_button_code(PointerButton::Left), true);
+        let mask = button_bit(PointerButton::Left) | button_bit(PointerButton::Right);
+
+        let honored = release_forced(&banco.pointer, &mut pressed, mask, 0);
+
+        assert_eq!(honored, button_bit(PointerButton::Left));
+        assert_eq!(
+            mask & !honored,
+            button_bit(PointerButton::Right),
+            "el bit de Right, que nunca estuvo apretado, sigue pendiente"
+        );
+        assert!(!pressed.any_pressed());
+        banco.connection.flush().unwrap();
+        assert_eq!(
+            leer_pedidos(&mut peer, pointer_id),
+            vec![boton(LEFT, false)]
+        );
+    }
+
+    #[test]
+    fn una_suelta_descartada_por_cola_llena_queda_en_la_mascara_forzada() {
+        let (events, _rx) = std::sync::mpsc::sync_channel::<InjectorCmd>(1);
+        let force = Arc::new(AtomicU8::new(0));
+        let sink = InjectorSink {
+            events,
+            release: Arc::new(AtomicBool::new(false)),
+            release_epoch: Arc::new(AtomicU64::new(0)),
+            force_release: force.clone(),
+        };
+        assert_eq!(
+            sink.send_event(InputEvent::PointerMotion { dx: 1, dy: 1 }),
+            SendOutcome::Sent
+        );
+        let suelta = InputEvent::PointerButton {
+            button: PointerButton::Right,
+            pressed: false,
+        };
+        assert_eq!(sink.send_event(suelta), SendOutcome::Dropped);
+        assert_eq!(
+            force.load(Ordering::SeqCst),
+            button_bit(PointerButton::Right)
+        );
+        // Una pulsación descartada, en cambio, no deja nada: perderla no traba.
+        let pulsacion = InputEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+        };
+        assert_eq!(sink.send_event(pulsacion), SendOutcome::Dropped);
+        assert_eq!(
+            force.load(Ordering::SeqCst),
+            button_bit(PointerButton::Right)
+        );
+    }
+
+    #[test]
+    fn pedir_soltar_deja_las_pulsaciones_ya_encoladas_con_una_epoca_vieja() {
+        let (events, rx) = std::sync::mpsc::sync_channel::<InjectorCmd>(4);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let sink = InjectorSink {
+            events,
+            release: Arc::new(AtomicBool::new(false)),
+            release_epoch: epoch.clone(),
+            force_release: Arc::new(AtomicU8::new(0)),
+        };
+        let pulsacion = InputEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+        };
+        sink.send_event(pulsacion.clone());
+        sink.request_release_all();
+        sink.send_event(pulsacion);
+
+        let Ok(InjectorCmd::Event { epoch: vieja, .. }) = rx.try_recv() else {
+            panic!("falta la pulsación previa a la revocación");
+        };
+        assert!(matches!(rx.try_recv(), Ok(InjectorCmd::ReleaseAll)));
+        let Ok(InjectorCmd::Event { epoch: nueva, .. }) = rx.try_recv() else {
+            panic!("falta la pulsación posterior a la revocación");
+        };
+        let actual = epoch.load(Ordering::SeqCst);
+        assert!(vieja < actual, "la previa queda obsoleta");
+        assert_eq!(nueva, actual, "la posterior sigue vigente");
+    }
+
+    #[test]
+    fn un_flush_que_nunca_se_destraba_termina_con_el_deadline_en_vez_de_girar() {
+        // Socket con el buffer de envío al mínimo y nadie leyendo del otro lado: tras
+        // encolar suficientes pedidos el `flush` da `WouldBlock` y no se destraba.
+        let banco = banco_wayland(Some(1024));
+        let mut trabado = false;
+        for _ in 0..200_000 {
+            banco.pointer.motion(0, 1.0, 1.0);
+            match banco.connection.flush() {
+                Ok(()) => {}
+                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    trabado = true;
+                    break;
+                }
+                Err(otro) => panic!("error inesperado al llenar el socket: {otro}"),
+            }
+        }
+        assert!(trabado, "no se logró llenar el socket");
+
+        let inicio = Instant::now();
+        let res = flush_retrying(&banco.connection);
+        let tardo = inicio.elapsed();
+
+        assert!(
+            matches!(res, Err(WaylandError::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "el WouldBlock persistente se devuelve como terminal: {res:?}"
+        );
+        assert!(tardo >= FLUSH_TOTAL_DEADLINE, "no corta antes del deadline");
+        assert!(
+            tardo < FLUSH_TOTAL_DEADLINE + std::time::Duration::from_secs(3),
+            "corta poco después del deadline, no gira para siempre: {tardo:?}"
+        );
+        drop(banco.peer);
+    }
+
+    #[test]
+    fn un_flush_que_se_destraba_antes_del_deadline_termina_bien() {
+        let banco = banco_wayland(Some(1024));
+        for _ in 0..200_000 {
+            banco.pointer.motion(0, 1.0, 1.0);
+            if banco.connection.flush().is_err() {
+                break;
+            }
+        }
+        // El «compositor» vuelve a leer: el reintento tiene que poder terminar.
+        let mut peer = banco.peer.try_clone().unwrap();
+        let lector = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        assert!(flush_retrying(&banco.connection).is_ok());
+        drop(banco);
+        let _ = lector.join();
+    }
 }

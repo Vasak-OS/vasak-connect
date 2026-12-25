@@ -7135,4 +7135,605 @@ mod tests {
             SessionRegistration::Admitted { paired: true }
         ));
     }
+
+    // ── Puerta de entrada del KVM: revocación en vivo, admisión atómica y suelta ──
+    //
+    // Pruebas del rework del gate (PR #55). Las que mueven `MASTER_INPUT_EPOCH` o el
+    // bus de permisos toman `ENV_LOCK`: la época es global del proceso y el bus se
+    // elige con una variable de entorno.
+
+    fn boton_izquierdo(pressed: bool) -> InputEvent {
+        InputEvent::PointerButton {
+            button: vasak_connect_protocol::wire::PointerButton::Left,
+            pressed,
+        }
+    }
+
+    fn tiene_boton_apretado(state: &State, id: &str) -> bool {
+        state.channel.as_ref().unwrap().sessions[id]
+            .held_buttons
+            .any_pressed()
+    }
+
+    fn apretar_boton_en(state: &mut State, id: &str) {
+        state
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut(id)
+            .unwrap()
+            .held_buttons
+            .apply(
+                crate::input_inject::linux_button_code(
+                    vasak_connect_protocol::wire::PointerButton::Left,
+                ),
+                true,
+            );
+    }
+
+    fn se_pidio_soltar(release: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        release.load(Ordering::SeqCst)
+    }
+
+    /// Un bus de D-Bus propio (un `dbus-daemon` con configuración mínima) con un
+    /// servicio de permisos de mentira que contesta siempre `respuesta`, o —con
+    /// `None`— una dirección que no existe, para el caso «servicio no disponible».
+    /// Apunta `DBUS_SYSTEM_BUS_ADDRESS` ahí y lo restaura al soltarse: quien lo usa
+    /// debe tener `ENV_LOCK`.
+    struct BusDePermisos {
+        child: Option<std::process::Child>,
+        _servicio: Option<zbus::Connection>,
+        _dir: std::path::PathBuf,
+        previo: Option<std::ffi::OsString>,
+    }
+
+    struct PermisosFalso {
+        respuesta: bool,
+    }
+
+    #[zbus::interface(name = "ar.net.vasak.os.Permissions")]
+    impl PermisosFalso {
+        fn check_permission(&self, _resource: &str, _detail: &str) -> bool {
+            self.respuesta
+        }
+    }
+
+    impl Drop for BusDePermisos {
+        fn drop(&mut self) {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            match self.previo.take() {
+                Some(v) => std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", v),
+                None => std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS"),
+            }
+            let _ = std::fs::remove_dir_all(&self._dir);
+        }
+    }
+
+    async fn bus_de_permisos(respuesta: Option<bool>) -> BusDePermisos {
+        use std::io::BufRead;
+        let dir = scratch_dir("bus-permisos");
+        let previo = std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS");
+        let Some(respuesta) = respuesta else {
+            std::env::set_var(
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                format!("unix:path={}/no-existe", dir.display()),
+            );
+            return BusDePermisos {
+                child: None,
+                _servicio: None,
+                _dir: dir,
+                previo,
+            };
+        };
+        let config = dir.join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>unix:path={}/bus</listen>\
+                 <auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" \
+                 eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("dbus-daemon")
+            .arg("--config-file")
+            .arg(&config)
+            .args(["--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("hace falta `dbus-daemon` para estas pruebas");
+        let mut direccion = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut direccion)
+            .unwrap();
+        let direccion = direccion.trim().to_string();
+        assert!(direccion.starts_with("unix:"), "dirección: {direccion:?}");
+        let servicio = zbus::connection::Builder::address(direccion.as_str())
+            .unwrap()
+            .name("ar.net.vasak.os.Permissions")
+            .unwrap()
+            .serve_at("/ar/net/vasak/os/Permissions", PermisosFalso { respuesta })
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &direccion);
+        BusDePermisos {
+            child: Some(child),
+            _servicio: Some(servicio),
+            _dir: dir,
+            previo,
+        }
+    }
+
+    /// Dos pares: `a` con el cache `Some(true)` y `b` con `Some(false)`.
+    async fn estado_con_a_concedido_y_b_denegado(
+    ) -> (Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>) {
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("b")
+            .unwrap()
+            .input_granted = Some(false);
+        (state, release)
+    }
+
+    #[tokio::test]
+    async fn una_autorizacion_que_capturo_una_epoca_vieja_no_asienta_el_cache_concedido() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("epoca-vieja");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(None).await;
+        // La autorización arranca y captura la época…
+        let epoca = MASTER_INPUT_EPOCH.load(Ordering::SeqCst);
+        // …y mientras consulta, el maestro se revoca (el barrido movió la época).
+        MASTER_INPUT_EPOCH.fetch_add(1, Ordering::SeqCst);
+
+        // Llega el `Allowed` rancio, calculado antes de la revocación.
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Allowed,
+            epoca,
+        )
+        .await;
+
+        assert_eq!(
+            verdict, None,
+            "el `Allowed` rancio se trata como no disponible"
+        );
+        assert_eq!(cache_de(&state, "a").await, None, "no reabre el corte");
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Unset,
+            "tampoco toca el estado por par"
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn una_autorizacion_con_la_epoca_vigente_si_asienta_el_cache_concedido() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("epoca-vigente");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(None).await;
+
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Allowed,
+            MASTER_INPUT_EPOCH.load(Ordering::SeqCst),
+        )
+        .await;
+
+        assert_eq!(verdict, Some(true));
+        assert_eq!(cache_de(&state, "a").await, Some(true));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn el_corte_con_el_maestro_denegado_pasa_las_sesiones_concedidas_a_denegadas() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(false)).await;
+        let (state, release) = estado_con_a_concedido_y_b_denegado().await;
+        let epoca = MASTER_INPUT_EPOCH.load(Ordering::SeqCst);
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            Some(false),
+            "se corta la concedida"
+        );
+        assert_eq!(cache_de(&state, "b").await, Some(false));
+        assert!(se_pidio_soltar(&release), "se sueltan los botones");
+        assert!(
+            MASTER_INPUT_EPOCH.load(Ordering::SeqCst) > epoca,
+            "el barrido mueve la época antes de reconsultar"
+        );
+        let guard = state.lock().await;
+        for id in ["a", "b"] {
+            assert_eq!(
+                guard.registry.peer_input_access(id),
+                crate::registry::PeerInputAccess::Unset,
+                "el corte del maestro no persiste nada por par ({id})"
+            );
+        }
+        drop(guard);
+        assert!(matches!(input_gate(&state, "a").await, InputGate::Denied));
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn el_corte_con_el_maestro_no_disponible_baja_a_none_y_no_inyecta_hasta_reconsultar() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(None).await;
+        let (state, release) = estado_con_a_concedido_y_b_denegado().await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "no disponible no es una denegación: queda sin decidir, no `Some(false)`"
+        );
+        assert_eq!(
+            cache_de(&state, "b").await,
+            Some(false),
+            "la denegada no cambia"
+        );
+        assert!(se_pidio_soltar(&release));
+        assert!(
+            matches!(input_gate(&state, "a").await, InputGate::Undecided),
+            "sin decidir: el hot path no inyecta y el próximo evento vuelve a consultar"
+        );
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Unset
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn el_corte_con_el_maestro_concedido_no_corta_y_levanta_solo_la_denegacion_rancia() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = estado_con_a_concedido_y_b_denegado().await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            Some(true),
+            "no se corta lo vigente"
+        );
+        assert_eq!(
+            cache_de(&state, "b").await,
+            None,
+            "la denegada rancia vuelve a sin decidir, nunca a `Some(true)` directo"
+        );
+        assert!(!se_pidio_soltar(&release), "no hubo corte: nada que soltar");
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn el_corte_sin_sesiones_concedidas_no_pide_soltar_botones() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(false)).await;
+        let (state, release) = state_con_dos_pares(None).await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert!(!se_pidio_soltar(&release));
+        assert_eq!(cache_de(&state, "a").await, None);
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn el_recheck_del_maestro_distingue_concedido_denegado_y_no_disponible() {
+        use crate::permiso::InputPermission;
+        let _env = ENV_LOCK.lock().await;
+        {
+            let _bus = bus_de_permisos(Some(true)).await;
+            assert_eq!(
+                crate::permiso::recheck_input_master("prueba").await,
+                InputPermission::Allowed
+            );
+        }
+        {
+            let _bus = bus_de_permisos(Some(false)).await;
+            assert_eq!(
+                crate::permiso::recheck_input_master("prueba").await,
+                InputPermission::Denied
+            );
+        }
+        {
+            let _bus = bus_de_permisos(None).await;
+            assert_eq!(
+                crate::permiso::recheck_input_master("prueba").await,
+                InputPermission::Unavailable
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn la_admision_registra_el_boton_y_manda_el_evento_si_el_gate_concede() {
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        let res = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+
+        // El inyector de prueba no tiene hilo: el envío informa «inyector muerto»,
+        // lo que prueba que el evento llegó hasta `send_event`.
+        assert!(matches!(res, InputAdmission::InjectorDied(1)));
+        assert!(tiene_boton_apretado(&*state.lock().await, "a"));
+    }
+
+    #[tokio::test]
+    async fn la_admision_descarta_el_evento_si_la_revocacion_gano_la_carrera() {
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        // El gate se leyó concedido, pero antes de que el evento entre al candado la
+        // revocación (cache cortado) ya aterrizó.
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("a")
+            .unwrap()
+            .input_granted = Some(false);
+
+        let res = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+
+        assert!(matches!(res, InputAdmission::Done), "no se envía");
+        assert!(
+            !tiene_boton_apretado(&*state.lock().await, "a"),
+            "y no deja un botón registrado que nadie va a soltar"
+        );
+    }
+
+    #[tokio::test]
+    async fn la_admision_relee_el_acceso_por_par_y_descarta_si_fue_revocado() {
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        state
+            .lock()
+            .await
+            .registry
+            .set_peer_input_access("a", crate::registry::PeerInputAccess::Revoked);
+
+        let res = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+
+        assert!(matches!(res, InputAdmission::Done));
+        assert!(!tiene_boton_apretado(&*state.lock().await, "a"));
+    }
+
+    #[tokio::test]
+    async fn la_admision_descarta_el_press_de_una_sesion_ya_reemplazada() {
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        // La sesión viva de `a` es la 1; el evento viene de la 2, que ya no es dueña.
+        let res = admit_input_event(&state, "a", 2, boton_izquierdo(true)).await;
+
+        assert!(matches!(res, InputAdmission::Done), "no se inyecta");
+        assert!(
+            !tiene_boton_apretado(&*state.lock().await, "a"),
+            "ni queda anotado en la sesión de reemplazo"
+        );
+    }
+
+    #[tokio::test]
+    async fn la_admision_de_una_sesion_inexistente_no_hace_nada() {
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        let res = admit_input_event(&state, "fantasma", 1, boton_izquierdo(true)).await;
+        assert!(matches!(res, InputAdmission::Done));
+    }
+
+    #[tokio::test]
+    async fn un_lector_viejo_no_marca_la_autorizacion_de_la_sesion_de_reemplazo() {
+        // La sesión viva es la 1; el lector viejo, de la 99, vio `Undecided` antes del
+        // reemplazo y retoma tarde.
+        let (state, _rx) = state_with_input(true, None).await;
+
+        assert!(
+            !mark_input_authorizing(&state, "par", 99).await,
+            "quien no es dueño de la ranura no lanza la consulta"
+        );
+        assert!(
+            !state.lock().await.channel.as_ref().unwrap().sessions["par"].input_authorizing,
+            "la bandera de la sesión nueva queda intacta: si no, quedaría trabada"
+        );
+        assert!(mark_input_authorizing(&state, "par", 1).await);
+    }
+
+    #[tokio::test]
+    async fn tras_desparear_por_el_par_el_cache_queda_sin_decidir_y_se_suelta_el_boton() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let (_server, connection) = test_connection().await;
+        let (state, _rx) = state_with_paired_session(7);
+        let (injector, release) = crate::input_inject::InputInjector::for_test(1);
+        {
+            let mut guard = state.lock().await;
+            guard.channel.as_mut().unwrap().input_injector = Some(injector);
+            let s = guard
+                .channel
+                .as_mut()
+                .unwrap()
+                .sessions
+                .get_mut("par")
+                .unwrap();
+            s.input_granted = Some(true);
+            s.input_authorizing = true;
+        }
+        apretar_boton_en(&mut *state.lock().await, "par");
+        let mut writer: Vec<u8> = Vec::new();
+
+        handle_message(
+            Message::Unpair,
+            "par",
+            7,
+            &peer_info(),
+            "yo",
+            "otro",
+            &mut writer,
+            &state,
+            &connection,
+        )
+        .await;
+
+        assert!(
+            se_pidio_soltar(&release),
+            "la suelta se pidió ANTES de limpiar el registro por sesión"
+        );
+        let guard = state.lock().await;
+        let s = &guard.channel.as_ref().unwrap().sessions["par"];
+        assert!(!s.paired);
+        assert_eq!(
+            s.input_granted, None,
+            "el cache viejo no sobrevive al desapareo"
+        );
+        assert!(!s.input_authorizing);
+        assert!(!s.held_buttons.any_pressed());
+        drop(guard);
+
+        // Un re-pareo de la MISMA sesión: pareada de nuevo, pero sin cache rancio.
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("par")
+            .unwrap()
+            .paired = true;
+        assert!(
+            matches!(input_gate(&state, "par").await, InputGate::Undecided),
+            "va por el camino normal de primera autorización, no `Granted` por cache"
+        );
+        assert!(mark_input_authorizing(&state, "par", 7).await);
+    }
+
+    #[tokio::test]
+    async fn tras_desparear_localmente_el_cache_queda_sin_decidir_y_se_suelta_el_boton() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("unpair-cache");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+
+        assert_eq!(unpair_peer_core(&state, "a").await, Ok(true));
+
+        assert!(
+            se_pidio_soltar(&release),
+            "suelta anticipada antes de limpiar"
+        );
+        assert_eq!(cache_de(&state, "a").await, None);
+        assert!(!tiene_boton_apretado(&*state.lock().await, "a"));
+        assert_eq!(
+            cache_de(&state, "b").await,
+            Some(true),
+            "el otro par no se toca"
+        );
+        // Re-pareo de la misma sesión: sin `Some(true)` rancio.
+        state
+            .lock()
+            .await
+            .channel
+            .as_mut()
+            .unwrap()
+            .sessions
+            .get_mut("a")
+            .unwrap()
+            .paired = true;
+        assert!(matches!(
+            input_gate(&state, "a").await,
+            InputGate::Undecided
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn reemplazar_una_sesion_con_un_boton_apretado_pide_la_suelta() {
+        let mut state = state_para_alta(Some(("par", "AA:BB")));
+        let (injector, release) = crate::input_inject::InputInjector::for_test(1);
+        let (vieja, _rx_vieja) = session(true, 1);
+        {
+            let ch = state.channel.as_mut().unwrap();
+            ch.input_injector = Some(injector);
+            ch.sessions.insert("par".into(), vieja);
+        }
+        apretar_boton_en(&mut state, "par");
+
+        let (result, _rx) = dar_de_alta(&mut state, "par", "AA:BB");
+
+        assert!(matches!(result, SessionRegistration::Admitted { .. }));
+        assert!(
+            se_pidio_soltar(&release),
+            "la tarea vieja saltea su limpieza por propiedad: la suelta va acá"
+        );
+        assert!(
+            !tiene_boton_apretado(&state, "par"),
+            "la sesión nueva entra con el registro vacío"
+        );
+    }
+
+    #[test]
+    fn reemplazar_una_sesion_sin_botones_apretados_no_pide_soltar() {
+        let mut state = state_para_alta(Some(("par", "AA:BB")));
+        let (injector, release) = crate::input_inject::InputInjector::for_test(1);
+        let (vieja, _rx_vieja) = session(true, 1);
+        {
+            let ch = state.channel.as_mut().unwrap();
+            ch.input_injector = Some(injector);
+            ch.sessions.insert("par".into(), vieja);
+        }
+
+        let _ = dar_de_alta(&mut state, "par", "AA:BB");
+
+        assert!(!se_pidio_soltar(&release));
+    }
+
+    #[tokio::test]
+    async fn habilitar_el_input_con_un_boton_apretado_pide_la_suelta_antes_de_resetear() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("enable-suelta");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+
+        assert_eq!(enable_input(&state, "a").await, Ok(true));
+
+        assert!(
+            se_pidio_soltar(&release),
+            "el reset del grant no saltea la suelta"
+        );
+        assert_eq!(cache_de(&state, "a").await, None);
+        assert!(!tiene_boton_apretado(&*state.lock().await, "a"));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn habilitar_el_input_sin_botones_apretados_no_pide_soltar() {
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("enable-sin-suelta");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+
+        assert_eq!(enable_input(&state, "a").await, Ok(true));
+
+        assert!(!se_pidio_soltar(&release));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
 }
