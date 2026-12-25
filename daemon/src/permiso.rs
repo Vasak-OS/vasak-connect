@@ -180,14 +180,25 @@ const RECHECK_INTENTOS: u32 = 3;
 /// decidido: corta al primer `Allowed`/`Denied` claro y, si los intentos se agotan en
 /// fallo, concluye `Unavailable`. Lo usa el canal al recibir `PermissionChanged`.
 pub async fn recheck_input_master(detail: &str) -> InputPermission {
-    for _ in 0..RECHECK_INTENTOS {
-        match query_permission_timeout(INPUT, detail, RECHECK_ESPERA).await {
-            Ok(true) => return InputPermission::Allowed,
-            Ok(false) => return InputPermission::Denied,
-            Err(_) => continue,
+    // Cota externa sobre TODO el loop, el connect incluido. `query_permission_timeout` abre
+    // la conexión al bus ANTES de su `timeout` per-intento, así que un connect colgado no lo
+    // cortaría ninguno de los timeouts internos; en el camino en vivo (salud ya en `true`) eso
+    // dejaría admitiendo entrada sin fin. Al expirar se concluye `Unavailable`, que el camino
+    // de corte trata como no disponible y limpia las concesiones a `None`.
+    let espera_total = RECHECK_ESPERA * RECHECK_INTENTOS;
+    let recheck = async {
+        for _ in 0..RECHECK_INTENTOS {
+            match query_permission_timeout(INPUT, detail, RECHECK_ESPERA).await {
+                Ok(true) => return InputPermission::Allowed,
+                Ok(false) => return InputPermission::Denied,
+                Err(_) => continue,
+            }
         }
-    }
-    InputPermission::Unavailable
+        InputPermission::Unavailable
+    };
+    tokio::time::timeout(espera_total, recheck)
+        .await
+        .unwrap_or(InputPermission::Unavailable)
 }
 
 /// Proxy mínimo para **suscribirse** a la señal `PermissionChanged` del servicio de

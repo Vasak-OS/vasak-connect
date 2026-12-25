@@ -2395,6 +2395,14 @@ fn spawn_master_input_watch(state: Arc<Mutex<State>>) {
 /// stream se cierra o falla. Cada `PermissionChanged` del recurso `input` dispara
 /// [`apply_master_input_revocation`]. Reaccionar a señales de otros uids es inocuo: el
 /// re-check es auto-ámbito (nuestro pid/exe), así que a lo sumo reconsulta de más.
+///
+/// Además de las señales, sigue el **dueño del nombre** del servicio. En zbus 5 un stream
+/// de señal plano sólo termina cuando cae la CONEXIÓN (el bus), no cuando el dueño del
+/// nombre `ar.net.vasak.os.Permissions` desaparece: si `vasak-permissions` se reinicia con
+/// el dbus-daemon vivo (upgrade, crash, `systemctl restart` — la interrupción más común),
+/// `stream.next()` quedaría bloqueado para siempre, la salud seguiría `true` y
+/// `admit_input_event` seguiría inyectando sobre un `input_granted=Some(true)` rancio. El
+/// cambio de dueño cierra esa ceguera.
 async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String> {
     // Ciego hasta probar lo contrario: mientras no haya una suscripción viva Y
     // reconciliada, la compuerta fail-closed ([`MASTER_WATCH_HEALTHY`]) no deja inyectar.
@@ -2406,6 +2414,15 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
         .receive_permission_changed()
         .await
         .map_err(|e| format!("no se pudo suscribir a PermissionChanged: {e}"))?;
+    // Seguir el dueño del nombre bien conocido del servicio (sobre el MISMO proxy/nombre que
+    // las señales): `None` ⇒ el servicio se cayó (ciego inmediato), `Some(_)` ⇒ volvió o fue
+    // reemplazado (reconciliar y re-sanar). Sin esto, un reinicio del servicio con el bus
+    // vivo dejaría el watch bloqueado en `stream.next()` con la salud rancia en `true`.
+    let mut owner_changes = proxy
+        .inner()
+        .receive_owner_changed()
+        .await
+        .map_err(|e| format!("no se pudo seguir al dueño del servicio de permisos: {e}"))?;
     // Reconciliar UNA vez recién suscripto: las señales de D-Bus no son durables, así
     // que una revocación caída durante la interrupción de la suscripción o entre
     // reintentos se perdió y dejaría una sesión con `input_granted=Some(true)` admitiendo
@@ -2417,15 +2434,47 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
     // Sana SÓLO tras suscribir Y reconciliar: recién ahora el stream cubre toda revocación
     // futura y lo perdido ya se reconcilió, así que admitir entrada vuelve a ser seguro.
     MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
-    while let Some(signal) = stream.next().await {
-        let Ok(args) = signal.args() else {
-            continue;
-        };
-        if args.resource_id() == crate::permiso::INPUT {
-            apply_master_input_revocation(state).await;
+    loop {
+        tokio::select! {
+            // `PermissionChanged`: lo de siempre. `None` ⇒ se cerró el stream (cayó la
+            // conexión/el bus) ⇒ a ciego y a reintentar.
+            signal = stream.next() => {
+                let Some(signal) = signal else {
+                    break;
+                };
+                let Ok(args) = signal.args() else {
+                    continue;
+                };
+                if args.resource_id() == crate::permiso::INPUT {
+                    apply_master_input_revocation(state).await;
+                }
+            }
+            // Cambio de dueño del nombre del servicio.
+            owner = owner_changes.next() => {
+                match owner {
+                    // Dueño → `None`: el servicio se cayó. A ciego de inmediato; la
+                    // compuerta en `admit_input_event` ya bloquea con salud=false, así que
+                    // NO se toca `input_granted` acá (reconciliar sin servicio daría
+                    // `Unavailable` y lo limpiaría de más; basta con cerrar la inyección).
+                    Some(None) => {
+                        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+                    }
+                    // Dueño → `Some`: el servicio volvió o fue reemplazado. Reconciliar como
+                    // en el arranque (una revocación caída mientras no estaba se perdió) y
+                    // recién entonces re-sanar. Nunca `store(true)` antes de reconciliar: se
+                    // mantiene el orden fail-closed.
+                    Some(Some(_)) => {
+                        apply_master_input_revocation(state).await;
+                        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+                    }
+                    // El stream de dueño se cerró (cayó la conexión): a ciego, igual que con
+                    // el de señales.
+                    None => break,
+                }
+            }
         }
     }
-    // El stream se cerró: sin suscripción viva se vuelve a ciego, y el reintento de
+    // Algún stream se cerró: sin suscripción viva se vuelve a ciego, y el reintento de
     // `spawn_master_input_watch` reconciliará y re-sanará al reconectar.
     MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
     Ok(())
