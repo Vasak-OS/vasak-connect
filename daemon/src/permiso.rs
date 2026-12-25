@@ -138,23 +138,31 @@ async fn query_permission_timeout(
     detalle: &str,
     espera: Duration,
 ) -> Result<bool, String> {
-    let connection = zbus::Connection::system()
-        .await
-        .map_err(|e| format!("no se pudo hablar con el servicio de permisos: {e}"))?;
-
     let argumentos = (recurso, detalle);
-    let llamada = connection.call_method(
-        Some("ar.net.vasak.os.Permissions"),
-        "/ar/net/vasak/os/Permissions",
-        Some("ar.net.vasak.os.Permissions"),
-        "CheckPermission",
-        &argumentos,
-    );
-
-    let respuesta = tokio::time::timeout(espera, llamada)
-        .await
-        .map_err(|_| format!("el permiso de {recurso} no se contestó a tiempo"))?
-        .map_err(|e| format!("no se pudo consultar el permiso de {recurso}: {e}"))?;
+    // Conectar al bus Y llamar quedan AMBOS acotados por `espera`. Si
+    // `Connection::system()` cuelga (el bus de sistema no responde), dejarlo fuera
+    // del timeout —como estaba— hacía que la consulta nunca settleara: en la
+    // autorización inicial eso deja `input_authorizing=true` trabado para la sesión
+    // y bloquea toda consulta posterior, sin que el watch recovery limpie el flag.
+    // `ESPERA` sigue siendo un deadline largo para que el diálogo del permiso tenga
+    // tiempo en el camino inicial; la expiración acá adentro mapea a `Err`.
+    let respuesta = tokio::time::timeout(espera, async {
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|e| format!("no se pudo hablar con el servicio de permisos: {e}"))?;
+        connection
+            .call_method(
+                Some("ar.net.vasak.os.Permissions"),
+                "/ar/net/vasak/os/Permissions",
+                Some("ar.net.vasak.os.Permissions"),
+                "CheckPermission",
+                &argumentos,
+            )
+            .await
+            .map_err(|e| format!("no se pudo consultar el permiso de {recurso}: {e}"))
+    })
+    .await
+    .map_err(|_| format!("el permiso de {recurso} no se contestó a tiempo"))??;
 
     respuesta
         .body()
