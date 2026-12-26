@@ -8666,6 +8666,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn una_caida_durante_la_reconciliacion_de_un_reemplazo_no_re_sana_la_compuerta() {
+        // Mientras la reconciliación de un reemplazo directo está en vuelo, el servicio
+        // nuevo se cae: su `NameOwnerChanged(Some → None)` queda buffereado en el stream.
+        // Al terminar la reconciliación la compuerta NO puede re-sanarse: el servicio ya no
+        // existe y admitir entrada sobre un grant reconciliado contra él sería fail-open.
+        let _env = ENV_LOCK.lock().await;
+        let mut bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let arranco_sano = esperar_salud(true).await;
+
+        let dbus = zbus::fdo::DBusProxy::new(bus.servicio.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut cambios = dbus
+            .receive_name_owner_changed_with_args(&[(0, "ar.net.vasak.os.Permissions")])
+            .await
+            .unwrap();
+
+        // Reemplazo directo con la reconciliación en vuelo (pausada).
+        bus.pausar(true);
+        let consultas_previas = bus.consultas.load(Ordering::SeqCst);
+        bus.reemplazar_dueno().await;
+        let en_vuelo = tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.consultas.load(Ordering::SeqCst) == consultas_previas {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+
+        // Durante la reconciliación el servicio nuevo se cae.
+        let soltado = bus
+            .reemplazo
+            .as_ref()
+            .unwrap()
+            .release_name("ar.net.vasak.os.Permissions")
+            .await
+            .unwrap();
+        // El observador ve el reemplazo y la caída: el segundo cambio ya salió del bus y
+        // queda buffereado en el stream del watch mientras `apply` sigue pausado.
+        let reemplazo = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+        let caida = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+
+        bus.pausar(false);
+        // Techo para que, de re-sanarse (el bug), se vea y no se pase de largo.
+        let re_sano = esperar_salud(true).await;
+        let salud_final = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(arranco_sano, "control: el watch arranca sano");
+        assert!(en_vuelo, "la reconciliación debía quedar en vuelo");
+        assert!(soltado, "control: el servicio nuevo tenía el nombre");
+        let reemplazo = reemplazo.unwrap().unwrap();
+        let caida = caida.unwrap().unwrap();
+        assert!(
+            reemplazo.args().unwrap().new_owner().is_some(),
+            "control: el primer cambio es el reemplazo"
+        );
+        assert!(
+            caida.args().unwrap().new_owner().is_none(),
+            "control: el segundo cambio es la caída del servicio"
+        );
+        assert!(
+            !re_sano && !salud_final,
+            "sin servicio del otro lado la compuerta no puede re-sanarse tras drenar la caída"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
     async fn la_senal_del_maestro_input_corta_una_sesion_concedida_que_el_arranque_dejo_viva() {
         // Aísla el camino de la señal: el maestro arranca concediendo, así que la
         // reconciliación de arranque NO corta; sólo `PermissionChanged` puede hacerlo.
