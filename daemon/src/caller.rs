@@ -202,4 +202,49 @@ mod tests {
             );
         }
     }
+
+    // `decide` es la decisión pura del guard: acá se prueba, incluido el
+    // fail-closed, que es lo que importa para la seguridad.
+
+    #[test]
+    fn decide_deja_pasar_a_un_llamante_autorizado() {
+        for ruta in ["/usr/bin/vasak-desktop", "/usr/bin/vasak-settings"] {
+            assert!(
+                decide(Ok(PathBuf::from(ruta))).is_ok(),
+                "{ruta:?} debería poder voltear el toggle"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_niega_a_un_llamante_no_autorizado_con_su_ruta() {
+        for ruta in ["/usr/bin/bash", "/tmp/vasak-desktop"] {
+            match decide(Ok(PathBuf::from(ruta))) {
+                Err(FdoError::AccessDenied(mensaje)) => {
+                    assert!(
+                        mensaje.contains(ruta) && mensaje.contains("no puede cambiar"),
+                        "mensaje inesperado para {ruta:?}: {mensaje}"
+                    );
+                }
+                otro => panic!("{ruta:?} debía dar AccessDenied, dio {otro:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn decide_falla_cerrado_si_no_se_pudo_resolver_al_llamante() {
+        for motivo in ["lo que sea", "", "no se pudo fijar el proceso 1: ESRCH"] {
+            match decide(Err(motivo.to_string())) {
+                Err(FdoError::AccessDenied(mensaje)) => {
+                    assert!(
+                        mensaje.contains("no se pudo identificar"),
+                        "mensaje inesperado: {mensaje}"
+                    );
+                }
+                otro => panic!(
+                    "un fallo de resolución ({motivo:?}) debía dar AccessDenied, dio {otro:?}"
+                ),
+            }
+        }
+    }
 }
