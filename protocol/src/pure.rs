@@ -884,6 +884,29 @@ pub fn login1_method(action: PowerAction) -> &'static str {
     }
 }
 
+// ── Control de entrada (inyección wlr) ───────────────────────────────────────
+
+/// Si se admite un evento de entrada que empuja un par, dados el pareo y si el
+/// permiso por capacidad quedó **concedido**.
+///
+/// Es la misma puerta que la energía, y por el mismo motivo: inyectar un
+/// movimiento, un clic o una tecla en el escritorio es tan sensible como
+/// suspenderlo —escribe en cualquier ventana—, así que no alcanza con estar
+/// pareado; hace falta además el permiso por capacidad `input`. **Falla cerrado**:
+/// `granted` es `true` sólo cuando el servicio de permisos contestó que sí; si
+/// denegó, no está, no contesta o tarda demasiado, el que llama pasa `false` y acá
+/// no se actúa.
+///
+/// A diferencia de la energía —una acción discreta por mensaje—, la entrada es un
+/// **flujo** (el puntero se mueve de a muchos eventos). Por eso el daemon consulta
+/// el permiso una sola vez por sesión y cachea la respuesta: esta decisión pura
+/// corre por cada evento contra ese estado ya resuelto, sin volver a abrir un
+/// diálogo. La composición vive acá para poder probar las salidas (concedido →
+/// inyecta; denegado o no consultable → no) sin red ni compositor.
+pub fn decide_incoming_input(paired: bool, granted: bool) -> bool {
+    paired && granted
+}
+
 // ── Recepción de archivos ────────────────────────────────────────────────────
 
 /// Tope de un archivo entrante, en bytes. Un `FileOffer` que lo pase se rechaza
@@ -1093,6 +1116,52 @@ mod tests {
     fn cada_accion_de_energia_mapea_a_su_metodo_de_login1() {
         assert_eq!(login1_method(PowerAction::Suspend), "Suspend");
         assert_eq!(login1_method(PowerAction::Lock), "LockSession");
+    }
+
+    #[test]
+    fn la_entrada_inyecta_solo_si_esta_pareado_y_el_permiso_esta_concedido() {
+        assert!(decide_incoming_input(true, true));
+    }
+
+    // `granted == false` cubre «denegado» y «no se pudo consultar» (servicio
+    // ausente, caído o lento): ambos colapsan vía `is_ok()` en el que llama, igual
+    // que en la energía.
+    #[test]
+    fn la_entrada_no_inyecta_con_permiso_denegado_o_no_consultable() {
+        assert!(!decide_incoming_input(true, false));
+    }
+
+    // `paired == false` también cubre «ya no pareado al inyectar» (re-chequeo tras
+    // la consulta de permiso): entra por esta misma rama.
+    #[test]
+    fn la_entrada_no_inyecta_sin_parear_aunque_el_permiso_este_concedido() {
+        assert!(!decide_incoming_input(false, true));
+        assert!(!decide_incoming_input(false, false));
+    }
+
+    /// La tabla entera: la entrada se inyecta únicamente con pareo Y permiso. Una
+    /// sola celda en verdadero, y las otras tres —en particular «sin parear» y «sin
+    /// permiso» por separado— no inyectan nunca (falla cerrado).
+    #[test]
+    fn la_tabla_de_verdad_de_la_entrada_es_un_y_estricto() {
+        let tabla = [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ];
+        for (paired, granted, esperado) in tabla {
+            assert_eq!(
+                decide_incoming_input(paired, granted),
+                esperado,
+                "paired={paired} granted={granted}"
+            );
+        }
+        // Sin pareo nunca, sin importar el permiso; sin permiso nunca, sin importar el pareo.
+        for flag in [false, true] {
+            assert!(!decide_incoming_input(false, flag));
+            assert!(!decide_incoming_input(flag, false));
+        }
     }
 
     fn peer(fingerprint: &str) -> PeerInfo {

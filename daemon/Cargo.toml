@@ -56,9 +56,20 @@ rustls-pki-types = "1"
 # dentro de un `select!` corrompe el flujo.
 tokio-util = { version = "0.7", features = ["codec"] }
 tokio-stream = "0.1"
+# `FutureExt::now_or_never`, para drenar sin bloquear los cambios de dueño ya
+# buffereados del watch del maestro antes de re-sanar la compuerta del KVM. Ya
+# está en el grafo (la trae zbus), así que declararla no agrega compilación.
+futures-util = { version = "0.3", default-features = false }
 bytes = "1"
 # Descubrimiento DNS-SD. Trae su propio hilo y entrega los eventos por un canal.
 mdns-sd = "0.22"
+# Inyección de entrada del KVM (teléfono→escritorio): el cliente Wayland y el
+# protocolo de puntero virtual de wlroots/Wayfire (`zwlr_virtual_pointer_v1`).
+# Mismas versiones que el resto del workspace (vasak-desktop, vasak-shot,
+# vasak-press-and-hold ya usan `wayland-client = 0.31`). El teclado virtual
+# (`wayland-protocols-misc` + `xkbcommon`) es un segundo corte y no entra todavía.
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Cliente del Secret Service estándar, para guardar la clave privada del
 # certificado. 0.6 es la última serie sobre zbus 5 (la 0.7 salta a zbus 6, que
 # metería un segundo major de zbus en el binario); con las features por omisión
