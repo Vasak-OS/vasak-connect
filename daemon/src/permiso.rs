@@ -188,11 +188,11 @@ const RECHECK_INTENTOS: u32 = 3;
 /// decidido: corta al primer `Allowed`/`Denied` claro y, si los intentos se agotan en
 /// fallo, concluye `Unavailable`. Lo usa el canal al recibir `PermissionChanged`.
 pub async fn recheck_input_master(detail: &str) -> InputPermission {
-    // Cota externa sobre TODO el loop, el connect incluido. `query_permission_timeout` abre
-    // la conexión al bus ANTES de su `timeout` per-intento, así que un connect colgado no lo
-    // cortaría ninguno de los timeouts internos; en el camino en vivo (salud ya en `true`) eso
-    // dejaría admitiendo entrada sin fin. Al expirar se concluye `Unavailable`, que el camino
-    // de corte trata como no disponible y limpia las concesiones a `None`.
+    // Cota externa sobre TODO el loop de reintentos. Desde que `query_permission_timeout` abre
+    // la conexión al bus DENTRO de su `timeout` per-intento, cada intento ya acota su propio
+    // connect; esta cota externa queda como defensa redundante sobre el loop completo. Al
+    // expirar se concluye `Unavailable`, que el camino de corte trata como no disponible y
+    // limpia las concesiones a `None`.
     let espera_total = RECHECK_ESPERA * RECHECK_INTENTOS;
     let recheck = async {
         for _ in 0..RECHECK_INTENTOS {
