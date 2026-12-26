@@ -93,6 +93,22 @@ static MASTER_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// `input_granted`, así que al recuperar la salud el reconcile es autoritativo.
 static MASTER_WATCH_HEALTHY: AtomicBool = AtomicBool::new(false);
 
+/// Si hay una reconciliación del maestro `input` **en vuelo**: desde que
+/// [`apply_master_input_revocation`] arranca el re-check (hasta ~1.5s, sin el candado)
+/// hasta que asienta el `input_granted` autoritativo **bajo** el candado.
+///
+/// Es distinta de [`MASTER_WATCH_HEALTHY`] a propósito: bajar la salud en cada
+/// `PermissionChanged` cortaría un arrastre legítimo en cada señal (grants incluidos),
+/// reintroduciendo el drop-por-blip. Esta compuerta, en cambio, **no** baja la salud:
+/// sólo bloquea los eventos **nuevos** (press, motion, scroll) durante la ventana del
+/// re-check, dejando pasar la suelta de un botón ya sostenido para no trabar un arrastre.
+/// Cierra la ventana residual tras una revocación **oída**: hasta que el re-check asienta,
+/// una sesión `input_granted=Some(true)`+`Granted`+salud `true` todavía pasaría el gate.
+/// Se lee en [`admit_input_event`] bajo el mismo candado de `State`; como baja **con** el
+/// asentamiento bajo ese candado, al bajar el `input_granted` autoritativo ya está escrito
+/// (si revocado, el gate bloquea igual; si concedido, se reanuda) —sin hueco—.
+static RECHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
 /// Cada cuánto se manda un `Ping` para mantener viva la sesión y notar un corte
 /// que el socket todavía no reportó.
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -1858,6 +1874,36 @@ async fn admit_input_event(
     if !MASTER_WATCH_HEALTHY.load(Ordering::SeqCst) {
         return InputAdmission::Done;
     }
+    // Reconciliación del maestro en vuelo: mientras [`apply_master_input_revocation`]
+    // reconsulta el permiso (hasta ~1.5s sin el candado) y todavía no asentó el
+    // `input_granted` autoritativo, se bloquean los eventos NUEVOS para no dejar una
+    // ventana residual tras una revocación oída. No se baja la salud —eso cortaría un
+    // arrastre legítimo en cada señal de permiso—; sólo se deja pasar la suelta de un
+    // botón que ESTA sesión tiene apretado, para que un arrastre no quede trabado (soltar
+    // un sostenido durante cualquier reconcile es seguro). Un press nuevo, el motion y el
+    // scroll se descartan como `Done`, sin tocar `held_buttons` ni `request_release_all`.
+    // Se lee bajo este mismo candado que la salud; al bajar el flag (bajo el candado, con
+    // el asentamiento) el grant autoritativo ya está escrito, así que no hay hueco.
+    if RECHECK_IN_FLIGHT.load(Ordering::SeqCst) {
+        let release_de_sostenido = match &event {
+            InputEvent::PointerButton {
+                button,
+                pressed: false,
+            } => guard
+                .channel
+                .as_ref()
+                .and_then(|ch| ch.sessions.get(device_id))
+                .is_some_and(|session| {
+                    session
+                        .held_buttons
+                        .is_pressed(crate::input_inject::linux_button_code(*button))
+                }),
+            _ => false,
+        };
+        if !release_de_sostenido {
+            return InputAdmission::Done;
+        }
+    }
     let Some(ch) = guard.channel.as_mut() else {
         return InputAdmission::Done;
     };
@@ -2335,10 +2381,20 @@ async fn apply_master_input_revocation(state: &Arc<Mutex<State>>) {
     // vuelo que haya consultado antes de esta revocación.
     MASTER_INPUT_EPOCH.fetch_add(1, Ordering::SeqCst);
 
+    // Marcar la reconciliación en vuelo ANTES del re-check (que corre sin el candado y
+    // tarda hasta ~1.5s): mientras tanto [`admit_input_event`] bloquea los eventos nuevos
+    // sin bajar la salud, dejando pasar sólo la suelta de un botón ya sostenido. El flag
+    // baja recién BAJO el candado, junto con el asentamiento, en todos los caminos de
+    // retorno de abajo (ver [`RECHECK_IN_FLIGHT`]).
+    RECHECK_IN_FLIGHT.store(true, Ordering::SeqCst);
+
     let master = crate::permiso::recheck_input_master(MASTER_RECHECK_DETAIL).await;
 
     let mut guard = state.lock().await;
     let Some(ch) = guard.channel.as_mut() else {
+        // Sin canal no hay nada que asentar ni sesión que admita entrada, pero el flag
+        // igual baja acá, bajo el candado, para no dejarlo colgado bloqueando.
+        RECHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
         return;
     };
     let mut cut = false;
@@ -2371,6 +2427,11 @@ async fn apply_master_input_revocation(state: &Arc<Mutex<State>>) {
             injector.sink().request_release_all();
         }
     }
+    // Asentamiento hecho: el `input_granted` autoritativo ya está escrito bajo este
+    // candado. Recién ahora baja el flag —en el MISMO guard que el barrido— para que no
+    // quede hueco: un evento que corra entre el asentamiento y este `store` ve el flag
+    // todavía activo (bloqueado), y el que corra después ya lee el grant autoritativo.
+    RECHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
 }
 
 /// Espera entre intentos de (re)suscripción a `PermissionChanged`: si el servicio no está
