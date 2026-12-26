@@ -85,38 +85,51 @@ async fn caller_executable(
     Ok(std::fs::canonicalize(&executable).unwrap_or(executable))
 }
 
+/// Decide si un llamante ya resuelto puede voltear el toggle de entrada por par.
+///
+/// Función **pura y sin efectos** sobre la ruta ya resuelta (o el fallo de
+/// resolución): es la decisión del guard aislada del glue, incluido el
+/// fail-closed. Un fallo de resolución (`Err`) se niega igual que una ruta no
+/// autorizada —nunca se da por autorizado lo que no se pudo verificar—. El
+/// logging queda en [`authorize_toggle_caller`] para que esta función se pueda
+/// probar sin él.
+pub(crate) fn decide(resolved: Result<PathBuf, String>) -> Result<(), FdoError> {
+    match resolved {
+        Ok(path) if is_authorized_toggle_caller(&path) => Ok(()),
+        Ok(path) => Err(FdoError::AccessDenied(format!(
+            "{} no puede cambiar el acceso a la entrada por par",
+            path.display()
+        ))),
+        Err(_) => Err(FdoError::AccessDenied(
+            "no se pudo identificar a quien llama al toggle de entrada".into(),
+        )),
+    }
+}
+
 /// Cierra el toggle de entrada por par a los binarios autorizados.
 ///
-/// Resuelve la ruta del llamante y la pasa por [`is_authorized_toggle_caller`].
-/// Falla **cerrado**: si no se pudo resolver quién llama (sin remitente, sin
-/// pid, sin ejecutable), se rechaza igual que un llamante no autorizado —nunca
-/// se da por autorizado lo que no se pudo verificar—.
+/// Sólo glue: resuelve la ruta del llamante, deja el rastro en el log y delega
+/// la decisión en [`decide`]. Falla **cerrado**: si no se pudo resolver quién
+/// llama (sin remitente, sin pid, sin ejecutable), se rechaza igual que un
+/// llamante no autorizado —la decisión y su fail-closed viven en [`decide`]—.
 pub async fn authorize_toggle_caller(
     connection: &Connection,
     header: &Header<'_>,
 ) -> Result<(), FdoError> {
-    let path = match caller_executable(connection, header).await {
-        Ok(path) => path,
-        Err(motivo) => {
-            warn!("no se pudo identificar a quien llama al toggle de entrada; se niega: {motivo}");
-            return Err(FdoError::AccessDenied(
-                "no se pudo identificar a quien llama al toggle de entrada".into(),
-            ));
-        }
-    };
+    let resolved = caller_executable(connection, header).await;
 
-    if !is_authorized_toggle_caller(&path) {
-        warn!(
+    match &resolved {
+        Ok(path) if is_authorized_toggle_caller(path) => {}
+        Ok(path) => warn!(
             "{} no puede cambiar el toggle de entrada por par; sólo {AUTHORIZED_TOGGLE_CALLERS:?}",
             path.display()
-        );
-        return Err(FdoError::AccessDenied(format!(
-            "{} no puede cambiar el acceso a la entrada por par",
-            path.display()
-        )));
+        ),
+        Err(motivo) => {
+            warn!("no se pudo identificar a quien llama al toggle de entrada; se niega: {motivo}")
+        }
     }
 
-    Ok(())
+    decide(resolved)
 }
 
 #[cfg(test)]
