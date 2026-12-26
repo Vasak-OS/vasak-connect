@@ -15,7 +15,7 @@ pub mod identity;
 pub mod pure;
 pub mod transport;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -33,8 +33,8 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::FramedRead;
 use tracing::{debug, info, warn};
 use vasak_connect_protocol::wire::{
-    BatteryStatus, DeviceKind, FileOffer, InputEvent, MediaAction, Message, PeerInfo, PowerAction,
-    ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
+    BatteryStatus, Capability, DeviceKind, FileOffer, InputEvent, MediaAction, Message, PeerInfo,
+    PowerAction, ScreencastCodec, ScreencastRequest, PROTOCOL_VERSION,
 };
 use vasak_connect_protocol::SecondScreenState;
 
@@ -210,10 +210,11 @@ const SCREENCAST_MIN_REFRESH_MHZ: u32 = 1_000;
 const SCREENCAST_MAX_REFRESH_MHZ: u32 = 360_000;
 
 /// Versión de protocolo mínima que entiende la segunda pantalla: se introdujo en la
-/// 5 ([`PROTOCOL_VERSION`]). Hoy `verify_hello` ya exige igualdad exacta de versión
-/// en el handshake, así que un par conectado es por fuerza v5; este gate explícito lo
-/// deja honesto y a prueba de que, si mañana la compatibilidad admite un rango, no se
-/// le ofrezca la segunda pantalla a un par que no la conoce.
+/// 5 ([`PROTOCOL_VERSION`]). Desde que el `Hello` admite un rango de versiones (piso
+/// [`pure::MIN_COMPATIBLE_PROTOCOL_VERSION`], hoy también 5), un par conectado es por
+/// fuerza `>= 5`, así que este gate siempre se cumple; se queda explícito para que el
+/// `ScreencastOffer` —que sólo el escritorio manda— nunca llegue a un par por debajo
+/// de la 5 si mañana el piso baja.
 const SCREENCAST_MIN_PROTOCOL_VERSION: u16 = 5;
 
 /// Cuánto se espera a que el par se conecte al puerto de carga de un envío antes
@@ -485,6 +486,16 @@ async fn read_self_name() -> String {
     self_name(contents.as_deref())
 }
 
+/// Las capacidades que el escritorio anuncia en su `Hello`. Hoy, el control de
+/// entrada del KVM: el escritorio siempre puede inyectar (tiene el inyector wlr), así
+/// que la disponibilidad del KVM la termina de decidir que el **par** también anuncie
+/// [`Capability::Input`] (ver [`pure::capability_negotiated`]). Se cachea una sola vez
+/// para no reconstruir el conjunto en el camino caliente de la entrada.
+fn own_capabilities() -> &'static BTreeSet<Capability> {
+    static OWN_CAPABILITIES: std::sync::OnceLock<BTreeSet<Capability>> = std::sync::OnceLock::new();
+    OWN_CAPABILITIES.get_or_init(|| BTreeSet::from([Capability::Input]))
+}
+
 /// Nuestra propia tarjeta de presentación, a partir de la identidad y el nombre.
 fn own_peer_info(identity: &Identity, name: &str) -> PeerInfo {
     PeerInfo {
@@ -493,6 +504,7 @@ fn own_peer_info(identity: &Identity, name: &str) -> PeerInfo {
         kind: DeviceKind::Desktop,
         protocol_version: PROTOCOL_VERSION,
         fingerprint: identity.fingerprint.clone(),
+        capabilities: own_capabilities().clone(),
     }
 }
 
@@ -1387,6 +1399,23 @@ where
             true
         }
         Message::Input(event) => {
+            // El KVM se ofrece sólo si la capacidad `Input` quedó **negociada**: la
+            // anuncian las dos puntas en su `Hello`. El escritorio siempre la anuncia
+            // ([`own_capabilities`]); un par que no la trae —uno en una versión
+            // anterior, que ni siquiera manda este mensaje, o uno que no soporta el
+            // KVM— la tiene *no disponible*, así que el evento se descarta y el resto
+            // del canal se conserva (decisión 2). La capacidad decide sólo la
+            // disponibilidad; inyectar de verdad sigue pasando por el pareo, el toggle
+            // por par y el permiso `input` del gate de abajo —una capacidad forjada no
+            // saltea ninguna de esas puertas—.
+            if !pure::capability_negotiated(
+                own_capabilities(),
+                &peer.capabilities,
+                Capability::Input,
+            ) {
+                debug!(%device_id, "el par no negoció la capacidad Input: KVM no disponible, se descarta el evento");
+                return true;
+            }
             // Inyectar entrada (mover el puntero, un clic, scroll) es tan sensible
             // como la energía —escribe en cualquier ventana—, así que comparte su
             // puerta: pareo + permiso por capacidad revocable (`input`). Pero la
@@ -4497,9 +4526,9 @@ async fn finish_screencast_teardown(
 /// * **Exige un par pareado con sesión viva**: busca la sesión de ese `device_id` y
 ///   la filtra por `paired`; si no hay ninguna, devuelve error **sin** crear la
 ///   salida headless (el mismo chequeo de confianza que la vía del teléfono). Como
-///   toda sesión abierta pasó `verify_hello` (igualdad exacta de versión), ese par es
-///   por fuerza v5, así que el gate de versión de la vía de red queda cubierto acá por
-///   construcción.
+///   toda sesión abierta pasó `verify_hello` (piso de versión `>= 5`), ese par es por
+///   fuerza `>= v5`, así que el gate de versión de la vía de red queda cubierto acá
+///   por construcción.
 /// * **Acota la geometría**: delega en [`start_second_screen_stream`], que valida con
 ///   [`validate_screencast_geometry`] (lados, área, refresco, densidad) antes de tocar
 ///   Wayfire o lanzar el helper —el mismo punto único que la vía del teléfono—.
@@ -6627,6 +6656,10 @@ mod tests {
             kind: DeviceKind::Phone,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: String::new(),
+            // Un teléfono que ejercita el KVM anuncia la capacidad `Input`: así las
+            // pruebas del gate de permiso llegan al gate, no las corta antes la
+            // negociación de capacidad.
+            capabilities: BTreeSet::from([Capability::Input]),
         }
     }
 
@@ -8123,6 +8156,57 @@ mod tests {
 
         assert!(keep, "la sesión sigue");
         assert!(!tiene_boton_apretado(&*state.lock().await, "par"));
+    }
+
+    /// Manda un `Message::Input` por `handle_message` de la sesión «a» (concedida,
+    /// con inyector de prueba) desde un par que anuncia `capabilities`.
+    async fn mandar_entrada_desde_par_con(capabilities: BTreeSet<Capability>) -> (bool, bool) {
+        let _env = ENV_LOCK.lock().await;
+        let _compositor = SinCompositor::nuevo();
+        let (_server, connection) = test_connection().await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        let mut peer = peer_info();
+        peer.device_id = "a".into();
+        peer.capabilities = capabilities;
+        let mut writer: Vec<u8> = Vec::new();
+
+        let keep = handle_message(
+            Message::Input(boton_izquierdo(true)),
+            "a",
+            1,
+            &peer,
+            "yo",
+            "otro",
+            &mut writer,
+            &state,
+            &connection,
+        )
+        .await;
+
+        let inyectado = tiene_boton_apretado(&*state.lock().await, "a");
+        (keep, inyectado)
+    }
+
+    #[tokio::test]
+    async fn un_par_sin_la_capacidad_input_no_inyecta_y_el_canal_sigue_vivo() {
+        // Pareado y con el permiso concedido: sin la capacidad, el KVM no está
+        // disponible, así que el evento se descarta antes del gate de permiso.
+        let (keep, inyectado) = mandar_entrada_desde_par_con(BTreeSet::new()).await;
+
+        assert!(keep, "descartar el evento no corta el resto del canal");
+        assert!(!inyectado, "sin la capacidad Input no se inyecta");
+    }
+
+    #[tokio::test]
+    async fn un_par_con_la_capacidad_input_llega_al_gate_de_permiso_y_se_inyecta() {
+        let (keep, inyectado) =
+            mandar_entrada_desde_par_con(BTreeSet::from([Capability::Input])).await;
+
+        assert!(keep);
+        assert!(
+            inyectado,
+            "con la capacidad negociada el evento llega al gate y, concedido, se admite"
+        );
     }
 
     impl BusDePermisos {
