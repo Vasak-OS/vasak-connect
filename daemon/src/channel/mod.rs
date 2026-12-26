@@ -2472,30 +2472,45 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
                         MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
                         apply_master_input_revocation(state).await;
                         // `apply_master_input_revocation` recicla hasta ~1.5s y en ese lapso el
-                        // `select!` no polea `owner_changes`: si un TERCER dueño toma el nombre
-                        // mientras tanto, su `NameOwnerChanged` queda buffereada en el stream.
-                        // Re-sanar sin drenarla reabriría la admisión sobre un grant reconciliado
-                        // contra el dueño ANTERIOR (CWE-863). Con la salud en `false`, se vacían
-                        // acá y ahora los cambios de dueño ya disponibles; `now_or_never` no
-                        // espera por los que todavía no llegaron (esos los cubre el `select!`).
+                        // `select!` no polea `owner_changes`: si el dueño vuelve a cambiar mientras
+                        // tanto, su `NameOwnerChanged` queda buffereada en el stream. Re-sanar sin
+                        // drenarla reabriría la admisión sobre un grant reconciliado contra un
+                        // dueño que ya no es el actual (CWE-863). Con la salud en `false`, se
+                        // vacían acá y ahora los cambios de dueño ya disponibles; `now_or_never` no
+                        // espera por los que todavía no llegaron (esos los cubre el `select!`). Lo
+                        // que decide re-sanar es la ÚLTIMA presencia vista, no «vi algún `None`»:
+                        // si durante el drenado el servicio se cae y lo último es un dueño AUSENTE,
+                        // se queda fail-closed y el `select!` espera a un dueño nuevo; recién si lo
+                        // último es un dueño PRESENTE (y ya reconciliado) se re-sana.
+                        let mut dueno_presente = true;
                         loop {
                             match owner_changes.next().now_or_never() {
-                                // Nada buffereado de inmediato: seguro re-sanar.
+                                // Nada más buffereado de inmediato: se decide con la última
+                                // presencia vista.
                                 None => break,
                                 // El stream se cerró: a ciego; se sale del watch (la salida hace
                                 // `store(false)`), como en los otros brazos.
                                 Some(None) => break 'watch,
-                                // El dueño desapareció: queda fail-closed, se sigue drenando.
-                                Some(Some(None)) => {}
-                                // Otro dueño ya buffereado: reconciliar de nuevo contra él antes
-                                // de volver a chequear si queda algo pendiente.
+                                // El dueño desapareció: queda fail-closed; se sigue drenando por si
+                                // después llega un reemplazo.
+                                Some(Some(None)) => {
+                                    dueno_presente = false;
+                                }
+                                // Otro dueño ya buffereado: reconciliar de nuevo contra él y marcar
+                                // presencia antes de volver a chequear si queda algo pendiente.
                                 Some(Some(Some(_))) => {
                                     apply_master_input_revocation(state).await;
+                                    dueno_presente = true;
                                 }
                             }
                         }
-                        // Recién con la cola de dueños vacía vuelve a ser seguro admitir.
-                        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+                        // Sólo se re-sana si el dueño final está PRESENTE y reconciliado. Si lo
+                        // último fue un dueño ausente (el servicio se fue durante el drenado), la
+                        // salud queda en `false` (fail-closed) y el `select!` externo espera a un
+                        // dueño nuevo que la vuelva a sanar.
+                        if dueno_presente {
+                            MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+                        }
                     }
                     // El stream de dueño se cerró (cayó la conexión): a ciego, igual que con
                     // el de señales.
