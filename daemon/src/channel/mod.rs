@@ -107,6 +107,11 @@ static MASTER_WATCH_HEALTHY: AtomicBool = AtomicBool::new(false);
 /// Se lee en [`admit_input_event`] bajo el mismo candado de `State`; como baja **con** el
 /// asentamiento bajo ese candado, al bajar el `input_granted` autoritativo ya está escrito
 /// (si revocado, el gate bloquea igual; si concedido, se reanuda) —sin hueco—.
+///
+/// **Supuesto:** su corrección se apoya en que hay **un solo** watcher
+/// ([`spawn_master_input_watch`] se invoca una vez), así que los re-checks corren en serie y
+/// nunca hay dos escritores concurrentes de este flag. Dos watchers solapados podrían pisar
+/// el `store(false)` de uno con el `store(true)` del otro y reabrir la ventana del primero.
 static RECHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Cada cuánto se manda un `Ping` para mantener viva la sesión y notar un corte
