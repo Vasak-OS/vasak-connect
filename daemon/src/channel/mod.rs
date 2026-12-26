@@ -8846,6 +8846,256 @@ mod tests {
         drop(bus);
     }
 
+    // ── Brazo vivo del gate: `RECHECK_IN_FLIGHT` ─────────────────────────────────
+    //
+    // Tras una revocación OÍDA (`PermissionChanged`) la reconciliación consulta el permiso
+    // sin el candado, hasta ~1.5s. En esa ventana la salud sigue en `true` (bajarla cortaría
+    // un arrastre legítimo en cada señal), así que lo único que cierra el hueco es
+    // `RECHECK_IN_FLIGHT`. Estas pruebas pausan `CheckPermission` en el bus de mentira para
+    // sostener la ventana abierta sin dormir. Los atomics son globales del proceso: todas
+    // toman `ENV_LOCK`.
+
+    /// Deja una reconciliación (`apply_master_input_revocation`) en vuelo: la consulta de
+    /// permiso entró al servicio de mentira y está pausada. Devuelve la tarea para esperarla
+    /// tras `bus.pausar(false)`.
+    async fn recheck_vivo_en_vuelo(
+        state: &Arc<Mutex<State>>,
+        bus: &BusDePermisos,
+    ) -> tokio::task::JoinHandle<()> {
+        bus.pausar(true);
+        let previas = bus.consultas.load(Ordering::SeqCst);
+        let tarea = tokio::spawn({
+            let state = state.clone();
+            async move { apply_master_input_revocation(&state).await }
+        });
+        let en_vuelo = tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.consultas.load(Ordering::SeqCst) == previas {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            en_vuelo,
+            "la consulta de reconciliación debía quedar en vuelo"
+        );
+        tarea
+    }
+
+    /// Termina la reconciliación pausada y espera a que asiente (el flag baja bajo el candado).
+    async fn terminar_recheck(bus: &BusDePermisos, tarea: tokio::task::JoinHandle<()>) {
+        bus.pausar(false);
+        tokio::time::timeout(Duration::from_secs(10), tarea)
+            .await
+            .expect("la reconciliación debía terminar")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn durante_el_recheck_vivo_un_press_nuevo_no_se_inyecta() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        let salud = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        let evento = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        let boton = tiene_boton_apretado(&*state.lock().await, "a");
+        terminar_recheck(&bus, tarea).await;
+
+        assert!(
+            salud,
+            "control: la ventana del brazo vivo es con salud `true`"
+        );
+        assert!(
+            matches!(evento, InputAdmission::Done),
+            "el press nuevo no llega al sink durante el recheck"
+        );
+        assert!(!boton, "y no queda registrado un botón que nadie suelte");
+    }
+
+    #[tokio::test]
+    async fn durante_el_recheck_vivo_el_motion_tampoco_se_inyecta() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        let motion =
+            admit_input_event(&state, "a", 1, InputEvent::PointerMotion { dx: 3, dy: 4 }).await;
+        let soltar = se_pidio_soltar(&release);
+        terminar_recheck(&bus, tarea).await;
+
+        assert!(
+            matches!(motion, InputAdmission::Done),
+            "el motion se descarta durante la ventana"
+        );
+        assert!(
+            !soltar,
+            "descartar no es revocar: no se piden sueltas por cada evento"
+        );
+    }
+
+    #[tokio::test]
+    async fn durante_el_recheck_vivo_la_suelta_de_un_boton_sostenido_si_pasa() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        let evento = admit_input_event(&state, "a", 1, boton_izquierdo(false)).await;
+        let sigue_apretado = tiene_boton_apretado(&*state.lock().await, "a");
+        terminar_recheck(&bus, tarea).await;
+
+        // El inyector de prueba no tiene hilo: `InjectorDied` prueba que llegó al sink.
+        assert!(
+            matches!(evento, InputAdmission::InjectorDied(1)),
+            "la suelta de un sostenido debe inyectarse aunque haya recheck en vuelo"
+        );
+        assert!(
+            !sigue_apretado,
+            "y el botón sale de `held_buttons`: no queda trabado"
+        );
+    }
+
+    #[tokio::test]
+    async fn durante_el_recheck_vivo_la_suelta_de_un_boton_no_sostenido_no_se_inyecta() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        let evento = admit_input_event(&state, "a", 1, boton_izquierdo(false)).await;
+        terminar_recheck(&bus, tarea).await;
+
+        assert!(
+            matches!(evento, InputAdmission::Done),
+            "sólo pasa la suelta de lo que ESTA sesión tiene apretado"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_blip_del_recheck_vivo_no_suelta_el_arrastre_ni_baja_la_salud() {
+        // Un `PermissionChanged` que termina en «sigue concedido» (blip, o un grant) durante
+        // un arrastre no puede cortarlo: ni bajar la salud, ni soltar los sostenidos.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        let salud_en_ventana = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        let soltar_en_ventana = se_pidio_soltar(&release);
+        let press_en_ventana = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        terminar_recheck(&bus, tarea).await;
+
+        let salud_final = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        let soltar_final = se_pidio_soltar(&release);
+        let apretado = tiene_boton_apretado(&*state.lock().await, "a");
+        let cache = cache_de(&state, "a").await;
+        let tras = admit_input_event(&state, "a", 1, boton_izquierdo(false)).await;
+
+        assert!(
+            salud_en_ventana && salud_final,
+            "el brazo vivo no baja `MASTER_WATCH_HEALTHY` (sería el drop-por-blip)"
+        );
+        assert!(!soltar_en_ventana, "en la ventana no se suelta nada");
+        assert!(
+            matches!(press_en_ventana, InputAdmission::Done),
+            "control: los eventos nuevos sí se descartan en la ventana"
+        );
+        assert!(
+            !soltar_final,
+            "un recheck que concluye concedido no suelta el arrastre"
+        );
+        assert!(apretado, "el botón sostenido sobrevive al blip");
+        assert_eq!(cache, Some(true), "la sesión sigue concedida");
+        assert!(
+            matches!(tras, InputAdmission::InjectorDied(1)),
+            "y el arrastre se puede terminar con su suelta"
+        );
+    }
+
+    #[tokio::test]
+    async fn al_asentarse_un_recheck_concedido_la_entrada_nueva_se_reanuda() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        let en_ventana = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        terminar_recheck(&bus, tarea).await;
+        let flag = RECHECK_IN_FLIGHT.load(Ordering::SeqCst);
+        let tras = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+
+        assert!(
+            matches!(en_ventana, InputAdmission::Done),
+            "control: bloqueado en la ventana"
+        );
+        assert!(!flag, "el flag baja al asentar");
+        assert!(
+            matches!(tras, InputAdmission::InjectorDied(1)),
+            "concedido: el press nuevo vuelve a admitirse"
+        );
+    }
+
+    #[tokio::test]
+    async fn al_asentarse_un_recheck_revocado_se_sueltan_los_botones_y_la_entrada_queda_cortada() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        // El maestro se revocó mientras la consulta estaba en vuelo.
+        bus.set_respuesta(false);
+        let en_ventana = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        let soltar_en_ventana = se_pidio_soltar(&release);
+        terminar_recheck(&bus, tarea).await;
+
+        let flag = RECHECK_IN_FLIGHT.load(Ordering::SeqCst);
+        let cache = cache_de(&state, "a").await;
+        let soltar = se_pidio_soltar(&release);
+        let tras = admit_input_event(&state, "a", 1, boton_izquierdo(true)).await;
+        let movimiento =
+            admit_input_event(&state, "a", 1, InputEvent::PointerMotion { dx: 1, dy: 1 }).await;
+
+        assert!(
+            matches!(en_ventana, InputAdmission::Done),
+            "control: bloqueado en la ventana"
+        );
+        assert!(
+            !soltar_en_ventana,
+            "control: el corte llega al asentar, no antes"
+        );
+        assert!(!flag, "el flag baja al asentar, también al revocar");
+        assert_eq!(cache, Some(false), "el recheck revocado corta la sesión");
+        assert!(soltar, "y se pidió soltar los botones sostenidos");
+        assert!(
+            matches!(tras, InputAdmission::Done) && matches!(movimiento, InputAdmission::Done),
+            "con el flag abajo, el gate por grant sigue cortando los eventos nuevos"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_recheck_vivo_sin_canal_no_deja_el_flag_colgado() {
+        // El camino de retorno temprano (canal ausente) también baja el flag; si no, el
+        // próximo canal arrancaría descartando toda la entrada.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        let tarea = recheck_vivo_en_vuelo(&state, &bus).await;
+        state.lock().await.channel = None;
+        terminar_recheck(&bus, tarea).await;
+
+        assert!(
+            !RECHECK_IN_FLIGHT.load(Ordering::SeqCst),
+            "el flag no queda colgado"
+        );
+    }
+
     #[tokio::test]
     async fn un_recheck_con_el_connect_colgado_concluye_no_disponible() {
         // Un socket que acepta la conexión pero nunca contesta el handshake: el connect de
