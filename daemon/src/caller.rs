@@ -1,0 +1,120 @@
+//! Quién llama al toggle de entrada (KVM) por par.
+//!
+//! El toggle `enable_input`/`revoke_input` vive en el bus de **sesión**, donde
+//! cualquier proceso de la sesión puede invocar cualquier método. Para el
+//! control de puntero y teclado eso es demasiado: un proceso cualquiera de la
+//! sesión no debería poder volver a habilitarse el KVM que la persona apagó. Así
+//! que el toggle se cierra a una lista chica de binarios de sistema —la UI que
+//! ofrece ese interruptor— identificados por la ruta del ejecutable detrás del
+//! pid, no por nombre ni por nada que el llamante controle.
+//!
+//! El patrón —pid por D-Bus, `pidfd` para fijar el proceso antes de leer su
+//! ejecutable (anti-TOCTOU) y después `/proc/<pid>/exe`— es el de
+//! `vasak-permissions` (`daemon/src/identity.rs`, `caller_of`). Acá alcanza con
+//! la ruta: no se guarda ninguna decisión, sólo se deja pasar o no.
+
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use tracing::warn;
+use zbus::fdo::{DBusProxy, Error as FdoError};
+use zbus::message::Header;
+use zbus::names::BusName;
+use zbus::Connection;
+
+/// Los únicos binarios que pueden voltear el toggle de entrada por par.
+///
+/// Es la UI que muestra ese interruptor: el escritorio (su menú de paneles) y
+/// la pantalla de configuración. Cualquier otro llamante del bus de sesión se
+/// rechaza. La comparación es contra la ruta absoluta instalada y nada más
+/// —igual que el registro del agente en `vasak-permissions`—: emparejar por
+/// nombre de archivo dejaría que una copia en la carpeta de la persona se
+/// colara.
+const AUTHORIZED_TOGGLE_CALLERS: [&str; 2] = ["/usr/bin/vasak-desktop", "/usr/bin/vasak-settings"];
+
+/// Si la ruta de un ejecutable puede voltear el toggle de entrada por par.
+///
+/// Función pura sobre la ruta ya resuelta: la parte verificable del cierre. La
+/// resolución del pid a la ruta (anti-TOCTOU) es aparte y vive en
+/// [`authorize_toggle_caller`], que no se puede probar sin un proceso real.
+pub fn is_authorized_toggle_caller(path: &Path) -> bool {
+    AUTHORIZED_TOGGLE_CALLERS
+        .iter()
+        .any(|allowed| path == Path::new(allowed))
+}
+
+/// Resuelve la ruta del ejecutable detrás del llamante del mensaje actual.
+///
+/// pid por el bus → `pidfd` para fijar el proceso (el kernel no reusa ese pid
+/// mientras se tiene el descriptor, así que leer `/proc/<pid>/exe` después no es
+/// una carrera) → el enlace del ejecutable, con los symlinks resueltos para no
+/// comparar contra un alias de la ruta instalada.
+async fn caller_executable(
+    connection: &Connection,
+    header: &Header<'_>,
+) -> Result<PathBuf, String> {
+    let sender = header
+        .sender()
+        .ok_or_else(|| "el mensaje no tiene remitente".to_string())?;
+
+    let proxy = DBusProxy::new(connection)
+        .await
+        .map_err(|e| format!("no se pudo consultar al bus: {e}"))?;
+
+    let pid = proxy
+        .get_connection_unix_process_id(BusName::from(sender.clone()))
+        .await
+        .map_err(|e| format!("no se pudo obtener el PID de {sender}: {e}"))?;
+
+    // Fijar el proceso antes de leer su ejecutable: entre que el bus nos da el
+    // pid y que leemos `/proc/<pid>/exe`, ese proceso podría salir y su número
+    // pasar a otro.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if raw < 0 {
+        return Err(format!(
+            "no se pudo fijar el proceso {pid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: un descriptor recién devuelto por un `pidfd_open` exitoso.
+    let _pidfd = unsafe { OwnedFd::from_raw_fd(raw as std::os::fd::RawFd) };
+
+    let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map_err(|e| format!("no se pudo resolver el ejecutable del proceso {pid}: {e}"))?;
+
+    Ok(std::fs::canonicalize(&executable).unwrap_or(executable))
+}
+
+/// Cierra el toggle de entrada por par a los binarios autorizados.
+///
+/// Resuelve la ruta del llamante y la pasa por [`is_authorized_toggle_caller`].
+/// Falla **cerrado**: si no se pudo resolver quién llama (sin remitente, sin
+/// pid, sin ejecutable), se rechaza igual que un llamante no autorizado —nunca
+/// se da por autorizado lo que no se pudo verificar—.
+pub async fn authorize_toggle_caller(
+    connection: &Connection,
+    header: &Header<'_>,
+) -> Result<(), FdoError> {
+    let path = match caller_executable(connection, header).await {
+        Ok(path) => path,
+        Err(motivo) => {
+            warn!("no se pudo identificar a quien llama al toggle de entrada; se niega: {motivo}");
+            return Err(FdoError::AccessDenied(
+                "no se pudo identificar a quien llama al toggle de entrada".into(),
+            ));
+        }
+    };
+
+    if !is_authorized_toggle_caller(&path) {
+        warn!(
+            "{} no puede cambiar el toggle de entrada por par; sólo {AUTHORIZED_TOGGLE_CALLERS:?}",
+            path.display()
+        );
+        return Err(FdoError::AccessDenied(format!(
+            "{} no puede cambiar el acceso a la entrada por par",
+            path.display()
+        )));
+    }
+
+    Ok(())
+}

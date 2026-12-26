@@ -15,6 +15,7 @@
 //! the windows, the list of known devices — belongs to the logged-in user.
 
 mod adb;
+mod caller;
 mod channel;
 mod hotplug;
 mod icon_extract;
@@ -36,6 +37,7 @@ use tokio::sync::Mutex;
 use tokio::time::{interval, sleep};
 use tracing::{debug, error, info, warn};
 use zbus::fdo::Error as FdoError;
+use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 use zbus::{connection, interface};
 
@@ -359,14 +361,16 @@ impl ConnectService {
     // ── Toggle de entrada (KVM) por par ──────────────────────────────────────
     //
     // `revoke_input`/`enable_input` son el interruptor **por teléfono**, aparte
-    // del permiso maestro global `input` de vasak-permissions. Como el resto del
-    // servicio corren en el bus de **sesión**: cualquier proceso de esa sesión
-    // puede llamarlos, así que este toggle **no** es una frontera contra un
-    // proceso hostil de la misma sesión —uno podría llamar `enable_input` para
-    // re-habilitarse—. Esa frontera la dan el permiso maestro global (que decide
-    // igual: habilitar un par no lo saltea) y el confinamiento del proceso
-    // (AppArmor), no este servicio; acá no hay un secreto que un proceso de la
-    // sesión no pueda, de todos modos, conseguir de otra forma.
+    // del permiso maestro global `input` de vasak-permissions. Corren en el bus
+    // de **sesión**, donde cualquier proceso puede invocar cualquier método, así
+    // que los dos mutadores se cierran a la UI que ofrece el interruptor
+    // (`caller::authorize_toggle_caller`, allowlist por ruta del ejecutable): un
+    // proceso cualquiera de la sesión no debería poder volver a habilitarse el
+    // KVM que la persona apagó. El permiso maestro global sigue decidiendo por
+    // encima (habilitar un par no lo saltea) y el confinamiento del proceso
+    // (AppArmor) sigue valiendo; el cierre por llamante es la capa que falta
+    // contra un proceso de la misma sesión. La lectura (`peer_input_access`) no
+    // muta nada y queda abierta.
 
     /// Revoca el acceso a la entrada (KVM) de un par: deja su estado por par en
     /// `Revoked` y, si está conectado, le suelta cualquier botón apretado. La
@@ -380,8 +384,10 @@ impl ConnectService {
     async fn revoke_input(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
         device_id: &str,
     ) -> Result<bool, FdoError> {
+        caller::authorize_toggle_caller(connection, &header).await?;
         let changed = channel::revoke_input(&self.state, device_id)
             .await
             .map_err(FdoError::Failed)?;
@@ -401,8 +407,10 @@ impl ConnectService {
     async fn enable_input(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
         device_id: &str,
     ) -> Result<bool, FdoError> {
+        caller::authorize_toggle_caller(connection, &header).await?;
         let changed = channel::enable_input(&self.state, device_id)
             .await
             .map_err(FdoError::Failed)?;
