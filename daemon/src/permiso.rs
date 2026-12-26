@@ -133,7 +133,7 @@ async fn query_permission(recurso: &str, detalle: &str) -> Result<bool, String> 
 /// Igual que [`query_permission`], pero con el `espera` explícito. El re-check en vivo
 /// del maestro ([`recheck_input_master`]) usa un timeout **corto** en vez de [`ESPERA`]:
 /// no hay diálogo del otro lado, es una reconsulta de un permiso ya decidido.
-async fn query_permission_timeout(
+pub(crate) async fn query_permission_timeout(
     recurso: &str,
     detalle: &str,
     espera: Duration,

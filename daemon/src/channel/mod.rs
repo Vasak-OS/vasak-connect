@@ -8723,4 +8723,37 @@ mod tests {
             "un connect colgado debe acotarse y concluir Unavailable, no colgar: {veredicto:?}"
         );
     }
+
+    #[tokio::test]
+    async fn la_consulta_inicial_con_el_connect_colgado_vence_por_su_propia_espera() {
+        // La autorización inicial no tiene cota externa: si el connect al bus quedara fuera
+        // del `timeout` de la consulta, nunca settlearía y `input_authorizing` quedaría
+        // trabado. Se llama directo con una espera corta: la cota es la propia consulta.
+        let _env = ENV_LOCK.lock().await;
+        let dir = scratch_dir("connect-colgado-inicial");
+        let _escucha = std::os::unix::net::UnixListener::bind(dir.join("colgado")).unwrap();
+        let previo = std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS");
+        std::env::set_var(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/colgado", dir.display()),
+        );
+
+        // El techo de 10s sólo evita colgar la suite si la cota faltara: no se mide el tiempo.
+        let resultado = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::permiso::query_permission_timeout("input", "", Duration::from_millis(200)),
+        )
+        .await;
+
+        match previo {
+            Some(v) => std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", v),
+            None => std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let interna = resultado.expect("la consulta debía acotarse sola, no colgar");
+        assert!(
+            interna.is_err_and(|e| e.contains("no se contestó a tiempo")),
+            "un connect colgado debe vencer como `Err` por la espera de la consulta"
+        );
+    }
 }
