@@ -118,3 +118,75 @@ pub async fn authorize_toggle_caller(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // La resolución pid -> ruta (`caller_executable`) y el guard
+    // (`authorize_toggle_caller`) hablan con el bus de sesión, `pidfd_open` y
+    // `/proc`: no se pueden probar de forma determinista sin montar un bus y un
+    // proceso real. Es glue (mismo criterio que `instancia_unica.rs`); lo que
+    // decide es `is_authorized_toggle_caller`, y esa es la que se cubre acá.
+
+    #[test]
+    fn el_escritorio_puede_voltear_el_toggle() {
+        assert!(is_authorized_toggle_caller(Path::new(
+            "/usr/bin/vasak-desktop"
+        )));
+    }
+
+    #[test]
+    fn la_configuracion_puede_voltear_el_toggle() {
+        assert!(is_authorized_toggle_caller(Path::new(
+            "/usr/bin/vasak-settings"
+        )));
+    }
+
+    #[test]
+    fn un_binario_cualquiera_no_puede_voltear_el_toggle() {
+        for ruta in [
+            "/usr/bin/bash",
+            "/usr/bin/evil",
+            "/usr/bin/vasak-connect",
+            "",
+        ] {
+            assert!(
+                !is_authorized_toggle_caller(Path::new(ruta)),
+                "{ruta:?} no debería estar autorizado"
+            );
+        }
+    }
+
+    #[test]
+    fn un_impostor_con_el_mismo_nombre_en_otra_ruta_no_pasa() {
+        for ruta in [
+            "/tmp/vasak-desktop",
+            "/tmp/vasak-settings",
+            "/home/atacante/vasak-desktop",
+            "/usr/local/bin/vasak-desktop",
+            "./vasak-desktop",
+            "vasak-settings",
+            "/usr/bin/../../tmp/vasak-desktop",
+        ] {
+            assert!(
+                !is_authorized_toggle_caller(Path::new(ruta)),
+                "{ruta:?} se coló por llamarse igual que un binario autorizado"
+            );
+        }
+    }
+
+    #[test]
+    fn una_ruta_que_solo_empieza_igual_no_pasa() {
+        for ruta in [
+            "/usr/bin/vasak-desktop-evil",
+            "/usr/bin/vasak-desktop/otro",
+            "/usr/bin/vasak-desktop.bak",
+        ] {
+            assert!(
+                !is_authorized_toggle_caller(Path::new(ruta)),
+                "{ruta:?} no debería estar autorizado"
+            );
+        }
+    }
+}
