@@ -7605,6 +7605,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn una_autorizacion_que_capturo_una_epoca_vieja_no_persiste_la_revocacion_por_par() {
+        // Un `Denied` calculado antes de que el maestro cambiara es rancio: persistir
+        // `Revoked` bloquearía al par entre reconexiones, porque un re-grant del maestro no
+        // limpia el estado por par. Debe quedar sin asentar (fail-closed: se re-consulta).
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("epoca-vieja-denegado");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(None).await;
+        let epoca = MASTER_INPUT_EPOCH.load(Ordering::SeqCst);
+        MASTER_INPUT_EPOCH.fetch_add(1, Ordering::SeqCst);
+
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Denied,
+            epoca,
+        )
+        .await;
+
+        assert_eq!(
+            verdict, None,
+            "el `Denied` rancio se trata como no disponible"
+        );
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "el próximo evento re-consulta"
+        );
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Unset,
+            "no persiste `Revoked`: un re-grant del maestro no lo limpiaría"
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn una_autorizacion_denegada_con_la_epoca_vigente_si_persiste_la_revocacion_por_par() {
+        // Control del camino que el guard no debe romper: con la época sin mover, un
+        // `Denied` sí corta la sesión y deja al par en `Revoked`.
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("epoca-vigente-denegado");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(None).await;
+
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Denied,
+            MASTER_INPUT_EPOCH.load(Ordering::SeqCst),
+        )
+        .await;
+
+        assert_eq!(verdict, Some(false));
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Revoked
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
+    async fn una_autorizacion_denegada_con_la_escucha_caida_si_persiste_la_revocacion_por_par() {
+        // La salud sólo descarta un grant nuevo: una revocación con la escucha caída es
+        // fail-closed y debe persistir (la época, sin mover, no la invalida).
+        let _env = ENV_LOCK.lock().await;
+        let cfg = scratch_dir("escucha-caida-denegado");
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        let (state, _release) = state_con_dos_pares(None).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+
+        let verdict = commit_input_authorization(
+            &state,
+            "a",
+            1,
+            crate::permiso::InputPermission::Denied,
+            MASTER_INPUT_EPOCH.load(Ordering::SeqCst),
+        )
+        .await;
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert_eq!(verdict, Some(false));
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            crate::registry::PeerInputAccess::Revoked
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[tokio::test]
     async fn el_corte_con_el_maestro_denegado_pasa_las_sesiones_concedidas_a_denegadas() {
         let _env = ENV_LOCK.lock().await;
         let bus = bus_de_permisos(Some(false)).await;
@@ -8340,13 +8433,88 @@ mod tests {
 
     /// Espera (con techo, sin dormir) a que la compuerta de salud pase a `esperada`.
     async fn esperar_salud(esperada: bool) -> bool {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        esperar_salud_hasta(esperada, Duration::from_secs(10)).await
+    }
+
+    async fn esperar_salud_hasta(esperada: bool, techo: Duration) -> bool {
+        tokio::time::timeout(techo, async {
             while MASTER_WATCH_HEALTHY.load(Ordering::SeqCst) != esperada {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .is_ok()
+    }
+
+    /// Vigía de la compuerta de salud: un hilo del SO (no una tarea) que, una vez
+    /// [`armado`](VigiaDeSalud::armar), anota si ALGUNA vez leyó `MASTER_WATCH_HEALTHY` en
+    /// `true`. Un muestreo desde una tarea del mismo runtime no ve un `store(true)` seguido
+    /// de un `store(false)` sin ningún `await` que ceda en el medio; este hilo sí. Las
+    /// pruebas que lo usan corren con runtime multihilo.
+    ///
+    /// Límite honesto: es un detector de la ventana, no una garantía. Que no haya un
+    /// `await` entre el drenado de `owner_changes` y el `store(true)` lo garantiza la
+    /// CONSTRUCCIÓN del watch (el bloque es síncrono salvo el re-reconciliar), no esta prueba.
+    struct VigiaDeSalud {
+        armado: Arc<std::sync::atomic::AtomicBool>,
+        visto_sano: Arc<std::sync::atomic::AtomicBool>,
+        parar: Arc<std::sync::atomic::AtomicBool>,
+        hilo: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl VigiaDeSalud {
+        fn iniciar() -> Self {
+            let armado = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let visto_sano = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let parar = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hilo = std::thread::spawn({
+                let (armado, visto_sano, parar) =
+                    (armado.clone(), visto_sano.clone(), parar.clone());
+                move || {
+                    while !parar.load(Ordering::SeqCst) {
+                        if armado.load(Ordering::SeqCst)
+                            && MASTER_WATCH_HEALTHY.load(Ordering::SeqCst)
+                        {
+                            visto_sano.store(true, Ordering::SeqCst);
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            Self {
+                armado,
+                visto_sano,
+                parar,
+                hilo: Some(hilo),
+            }
+        }
+
+        /// Desde acá, cualquier lectura en `true` cuenta. Armar sólo con la salud ya en `false`.
+        fn armar(&self) {
+            assert!(
+                !MASTER_WATCH_HEALTHY.load(Ordering::SeqCst),
+                "el vigía se arma con la compuerta ya cerrada"
+            );
+            self.armado.store(true, Ordering::SeqCst);
+        }
+
+        /// Detiene el hilo y dice si la salud llegó a leerse en `true` estando armado.
+        fn detener(mut self) -> bool {
+            self.parar.store(true, Ordering::SeqCst);
+            if let Some(hilo) = self.hilo.take() {
+                let _ = hilo.join();
+            }
+            self.visto_sano.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for VigiaDeSalud {
+        fn drop(&mut self) {
+            self.parar.store(true, Ordering::SeqCst);
+            if let Some(hilo) = self.hilo.take() {
+                let _ = hilo.join();
+            }
+        }
     }
 
     #[tokio::test]
@@ -8718,12 +8886,21 @@ mod tests {
         drop(bus);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn una_caida_durante_la_reconciliacion_de_un_reemplazo_no_re_sana_la_compuerta() {
         // Mientras la reconciliación de un reemplazo directo está en vuelo, el servicio
         // nuevo se cae: su `NameOwnerChanged(Some → None)` queda buffereado en el stream.
         // Al terminar la reconciliación la compuerta NO puede re-sanarse: el servicio ya no
         // existe y admitir entrada sobre un grant reconciliado contra él sería fail-open.
+        //
+        // Qué es determinista y qué no. Determinista: con la reconciliación pausada y la caída
+        // ya buffereada, la salud es `false` (se afirma en ese instante, no al final). El
+        // `store(true)` espurio, en cambio, duraría el tiempo de un `select!` sin ceder: un
+        // muestreo desde una tarea no lo ve, así que lo vigila un hilo del SO ([`VigiaDeSalud`])
+        // que anota si la salud llegó a leerse `true` desde que se cerró la compuerta. Residual
+        // garantizado por CONSTRUCCIÓN y no por prueba: que otra tarea no pueda leer `true` en la
+        // ventana entre el drenado y el `store` (no hay `await` en el medio); el vigía lo
+        // detecta con muy alta probabilidad, no con certeza.
         let _env = ENV_LOCK.lock().await;
         let mut bus = bus_de_permisos(Some(true)).await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
@@ -8753,6 +8930,9 @@ mod tests {
         })
         .await
         .is_ok();
+        // Con la consulta en vuelo la salud ya bajó: desde acá se vigila que no suba.
+        let vigia = VigiaDeSalud::iniciar();
+        vigia.armar();
 
         // Durante la reconciliación el servicio nuevo se cae.
         let soltado = bus
@@ -8766,10 +8946,13 @@ mod tests {
         // queda buffereado en el stream del watch mientras `apply` sigue pausado.
         let reemplazo = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
         let caida = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+        // Instante determinista: caída buffereada y reconciliación aún pausada.
+        let salud_con_la_caida_buffereada = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
 
         bus.pausar(false);
-        // Techo para que, de re-sanarse (el bug), se vea y no se pase de largo.
-        let re_sano = esperar_salud(true).await;
+        // Techo corto: de re-sanarse (el bug) se ve; no se espera un valor final por muestreo.
+        let re_sano = esperar_salud_hasta(true, Duration::from_secs(1)).await;
+        let vio_sano = vigia.detener();
         let salud_final = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
         watcher.abort();
         MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
@@ -8788,9 +8971,170 @@ mod tests {
             "control: el segundo cambio es la caída del servicio"
         );
         assert!(
-            !re_sano && !salud_final,
+            !salud_con_la_caida_buffereada,
+            "con la caída buffereada y la reconciliación en vuelo la compuerta sigue cerrada"
+        );
+        assert!(
+            !re_sano && !vio_sano && !salud_final,
             "sin servicio del otro lado la compuerta no puede re-sanarse tras drenar la caída"
         );
+        drop(bus);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn una_caida_durante_la_reconciliacion_de_arranque_no_re_sana_la_compuerta() {
+        // Igual que el reemplazo directo, pero en el ARRANQUE/retry del watch: la
+        // reconciliación inicial está en vuelo cuando el servicio se cae. Su cambio de dueño
+        // queda buffereado y la compuerta no puede subir a `true` sobre un grant reconciliado
+        // contra un dueño que ya no existe. (Ver el residual por construcción en la prueba del
+        // reemplazo.)
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let dbus = zbus::fdo::DBusProxy::new(bus.servicio.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut cambios = dbus
+            .receive_name_owner_changed_with_args(&[(0, "ar.net.vasak.os.Permissions")])
+            .await
+            .unwrap();
+
+        // La reconciliación de arranque queda en vuelo (pausada), sin reemplazo previo.
+        bus.pausar(true);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let en_vuelo = tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.consultas.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let vigia = VigiaDeSalud::iniciar();
+        vigia.armar();
+
+        // El servicio se cae durante esa reconciliación.
+        bus.soltar_nombre().await;
+        let caida = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+        let salud_con_la_caida_buffereada = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+
+        bus.pausar(false);
+        let re_sano = esperar_salud_hasta(true, Duration::from_secs(1)).await;
+        let vio_sano = vigia.detener();
+        let salud_final = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+
+        // Control positivo: el watch sigue vivo y, al volver el servicio, sí re-sana.
+        bus.retomar_nombre().await;
+        let sana_al_volver = esperar_salud(true).await;
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(
+            en_vuelo,
+            "la reconciliación de arranque debía quedar en vuelo"
+        );
+        assert!(
+            caida
+                .unwrap()
+                .unwrap()
+                .args()
+                .unwrap()
+                .new_owner()
+                .is_none(),
+            "control: el cambio observado es la caída del servicio"
+        );
+        assert!(
+            !salud_con_la_caida_buffereada,
+            "con la caída buffereada la compuerta de arranque sigue cerrada"
+        );
+        assert!(
+            !re_sano && !vio_sano && !salud_final,
+            "la compuerta de arranque no puede re-sanarse con el servicio caído"
+        );
+        assert!(
+            sana_al_volver,
+            "control: con el servicio de vuelta el watch re-sana"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn al_perder_el_duenio_del_servicio_se_sueltan_los_botones_apretados() {
+        // Con la salud en `false` la admisión descarta hasta los `release`: sin esta suelta,
+        // un botón que el par dejó apretado quedaría trabado en el escritorio.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let arranco_sano = esperar_salud(true).await;
+        let soltado_antes = se_pidio_soltar(&release);
+
+        bus.soltar_nombre().await;
+        let ciego = esperar_salud(false).await;
+        // Positivo con techo: la suelta llega tras bajar la salud.
+        let solto = tokio::time::timeout(Duration::from_secs(5), async {
+            while !se_pidio_soltar(&release) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(arranco_sano, "control: el watch arranca sano");
+        assert!(!soltado_antes, "control: hasta acá nadie pidió soltar");
+        assert!(ciego, "la pérdida del dueño deja la compuerta cerrada");
+        assert!(solto, "y se pide soltar el botón que quedó apretado");
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn un_reemplazo_directo_con_el_maestro_concedido_no_suelta_los_botones() {
+        // La suelta es sólo de la pérdida real del dueño: un reemplazo que sigue concediendo
+        // (recheck en vuelo) no corta nada y no debe soltar botones.
+        let _env = ENV_LOCK.lock().await;
+        let mut bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let arranco_sano = esperar_salud(true).await;
+
+        let consultas_previas = bus.consultas.load(Ordering::SeqCst);
+        bus.reemplazar_dueno().await;
+        let reconsulto = tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.consultas.load(Ordering::SeqCst) == consultas_previas {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let sano_de_nuevo = esperar_salud(true).await;
+        let soltado = se_pidio_soltar(&release);
+        let boton = tiene_boton_apretado(&*state.lock().await, "a");
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(arranco_sano, "control: el watch arranca sano");
+        assert!(reconsulto, "control: el reemplazo reconcilia");
+        assert!(sano_de_nuevo, "control: el watch re-sana");
+        assert!(
+            !soltado,
+            "el maestro sigue concediendo: no se sueltan botones"
+        );
+        assert!(boton, "el botón de la sesión sigue apretado");
         drop(bus);
     }
 
