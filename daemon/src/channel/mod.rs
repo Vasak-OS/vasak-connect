@@ -8911,6 +8911,15 @@ mod tests {
         // garantizado por CONSTRUCCIÓN y no por prueba: que otra tarea no pueda leer `true` en la
         // ventana entre el drenado y el `store` (no hay `await` en el medio); el vigía lo
         // detecta con muy alta probabilidad, no con certeza.
+        //
+        // Por qué el muestreo del vigía alcanza (y no hace falta registrar las escrituras).
+        // El código DRENA la pérdida ANTES del `store(true)` condicional. Quitar el guard
+        // (`dueno_presente`) deja un `store(true)` INCONDICIONAL tras haber consumido ya la
+        // pérdida: nadie vuelve a bajar la salud (el `select!` no la ve de nuevo), así que la
+        // regresión es un `true` PERSISTENTE, no una transición breve true→false: lo ve el
+        // vigía, `esperar_salud_hasta` y `salud_final`. Sólo omitir el drenado entero produciría
+        // un `true` breve (el `select!` lo bajaría enseguida); es probabilístico por naturaleza,
+        // pero se verificó por mutación que el vigía lo caza (10/10).
         let _env = ENV_LOCK.lock().await;
         let mut bus = bus_de_permisos(Some(true)).await;
         let (state, _release) = state_con_dos_pares(Some(true)).await;
@@ -9104,6 +9113,173 @@ mod tests {
         assert!(!soltado_antes, "control: hasta acá nadie pidió soltar");
         assert!(ciego, "la pérdida del dueño deja la compuerta cerrada");
         assert!(solto, "y se pide soltar el botón que quedó apretado");
+        drop(bus);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn una_caida_buffereada_en_el_drenado_de_arranque_suelta_los_botones_apretados() {
+        // La reconciliación de arranque está en vuelo (pausada) y el servicio se cae: su
+        // pérdida de dueño queda buffereada y la consume el DRENADO de arranque, no el
+        // `select!`. Con la salud en `false` la admisión descarta hasta los `release`, así
+        // que ese drenado tiene que soltar el botón que el par dejó apretado.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let dbus = zbus::fdo::DBusProxy::new(bus.servicio.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut cambios = dbus
+            .receive_name_owner_changed_with_args(&[(0, "ar.net.vasak.os.Permissions")])
+            .await
+            .unwrap();
+
+        bus.pausar(true);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let en_vuelo = tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.consultas.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let soltado_antes = se_pidio_soltar(&release);
+
+        bus.soltar_nombre().await;
+        let caida = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+        bus.pausar(false);
+        // Positivo con techo: la suelta sale del drenado al terminar la reconciliación.
+        let solto = tokio::time::timeout(Duration::from_secs(5), async {
+            while !se_pidio_soltar(&release) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let salud_final = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(
+            en_vuelo,
+            "la reconciliación de arranque debía quedar en vuelo"
+        );
+        assert!(!soltado_antes, "control: hasta acá nadie pidió soltar");
+        assert!(
+            caida
+                .unwrap()
+                .unwrap()
+                .args()
+                .unwrap()
+                .new_owner()
+                .is_none(),
+            "control: el cambio observado es la caída del servicio"
+        );
+        assert!(
+            solto,
+            "el drenado de arranque que ve la pérdida del dueño debe soltar el botón apretado"
+        );
+        assert!(
+            !salud_final,
+            "control: sin servicio la compuerta sigue cerrada"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn una_caida_buffereada_en_el_drenado_de_reemplazo_suelta_los_botones_apretados() {
+        // Igual, pero en el reemplazo directo: durante su reconciliación (pausada) el
+        // servicio nuevo se cae y la pérdida la consume el DRENADO de reemplazo.
+        let _env = ENV_LOCK.lock().await;
+        let mut bus = bus_de_permisos(Some(true)).await;
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        apretar_boton_en(&mut *state.lock().await, "a");
+        MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+        let watcher = tokio::spawn({
+            let state = state.clone();
+            async move { watch_master_input_once(&state).await }
+        });
+        let arranco_sano = esperar_salud(true).await;
+        let dbus = zbus::fdo::DBusProxy::new(bus.servicio.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut cambios = dbus
+            .receive_name_owner_changed_with_args(&[(0, "ar.net.vasak.os.Permissions")])
+            .await
+            .unwrap();
+
+        bus.pausar(true);
+        let consultas_previas = bus.consultas.load(Ordering::SeqCst);
+        bus.reemplazar_dueno().await;
+        let en_vuelo = tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.consultas.load(Ordering::SeqCst) == consultas_previas {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let soltado_antes = se_pidio_soltar(&release);
+
+        let soltado = bus
+            .reemplazo
+            .as_ref()
+            .unwrap()
+            .release_name("ar.net.vasak.os.Permissions")
+            .await
+            .unwrap();
+        let reemplazo = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+        let caida = tokio::time::timeout(Duration::from_secs(10), cambios.next()).await;
+        bus.pausar(false);
+        let solto = tokio::time::timeout(Duration::from_secs(5), async {
+            while !se_pidio_soltar(&release) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let salud_final = MASTER_WATCH_HEALTHY.load(Ordering::SeqCst);
+        watcher.abort();
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+
+        assert!(arranco_sano, "control: el watch arranca sano");
+        assert!(
+            en_vuelo,
+            "la reconciliación del reemplazo debía quedar en vuelo"
+        );
+        assert!(soltado, "control: el servicio nuevo tenía el nombre");
+        assert!(!soltado_antes, "control: hasta acá nadie pidió soltar");
+        assert!(
+            reemplazo
+                .unwrap()
+                .unwrap()
+                .args()
+                .unwrap()
+                .new_owner()
+                .is_some(),
+            "control: el primer cambio es el reemplazo"
+        );
+        assert!(
+            caida
+                .unwrap()
+                .unwrap()
+                .args()
+                .unwrap()
+                .new_owner()
+                .is_none(),
+            "control: el segundo cambio es la caída del servicio"
+        );
+        assert!(
+            solto,
+            "el drenado de reemplazo que ve la pérdida del dueño debe soltar el botón apretado"
+        );
+        assert!(
+            !salud_final,
+            "control: sin servicio la compuerta sigue cerrada"
+        );
         drop(bus);
     }
 
