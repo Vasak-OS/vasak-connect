@@ -2211,21 +2211,33 @@ async fn commit_input_authorization(
     // dejó el par en `Revoked`, y esa revocación debe ganar.
     let current_peer = guard.registry.peer_input_access(device_id);
     let mut auth = resolve_input_authorization(master, still_paired, current_peer);
-    // FIX TOCTOU: si el maestro-input se revocó MIENTRAS esta autorización consultaba
-    // (la época se movió), un `Some(true)` calculado a partir de un `Allowed` rancio
-    // reabriría el corte que `apply_master_input_revocation` acaba de hacer. Se lo trata
-    // como no disponible: cache `None` (el próximo evento re-consulta) y el par no se
-    // toca. Ver [`MASTER_INPUT_EPOCH`]. El barrido de `apply_...` cubre el orden inverso
-    // (si esta escritura llega antes del bump, el barrido la pisa después).
+    // FIX TOCTOU: si el maestro-input cambió MIENTRAS esta autorización consultaba (la
+    // época se movió), la lectura del maestro quedó rancia y no se asienta nada derivado
+    // de ella: cache `None` (el próximo evento re-consulta) y el par no se toca. Ver
+    // [`MASTER_INPUT_EPOCH`]. El guard es simétrico, cubre los dos sentidos:
     //
-    // Fail-closed: lo mismo si la escucha de revocación no está viva (`!MASTER_WATCH_HEALTHY`):
-    // con el watch caído no se puede saber si el maestro sigue concediendo, así que no se
-    // asienta un grant nuevo. Reusa el camino «no disponible»; al recuperar la salud, el
-    // próximo evento vuelve a consultar.
-    if matches!(auth.cache, Some(true))
-        && (MASTER_INPUT_EPOCH.load(Ordering::SeqCst) != authorize_epoch
-            || !MASTER_WATCH_HEALTHY.load(Ordering::SeqCst))
-    {
+    // - `Allowed` rancio → `Some(true)`: reabriría el corte que `apply_master_input_revocation`
+    //   acaba de hacer. (El barrido de `apply_...` cubre además el orden inverso sobre el
+    //   cache de la sesión: si esta escritura llega antes del bump, el barrido la pisa.)
+    // - `Denied` rancio → `persist: Some(Revoked)`: persistiría una revocación por par que
+    //   un re-grant del maestro NO limpia (el maestro es ortogonal al estado por par: el
+    //   barrido de `apply_...` con `Allowed` sólo levanta el cache, no toca el registro),
+    //   así que el par quedaría bloqueado entre reconexiones hasta habilitar input localmente.
+    //   Acá no hay barrido que lo deshaga, por eso el guard tiene que atrapar la escritura.
+    //
+    // Fail-closed: un grant nuevo se descarta TAMBIÉN si la escucha de revocación no está
+    // viva (`!MASTER_WATCH_HEALTHY`): con el watch caído no se puede saber si el maestro
+    // sigue concediendo. La revocación, en cambio, se mira SÓLO contra la época: un `Denied`
+    // con la escucha caída es fail-closed y SÍ debe persistir. En ambos casos se reusa el
+    // camino «no disponible»; al recuperar la salud, el próximo evento vuelve a consultar.
+    let epoch_moved = MASTER_INPUT_EPOCH.load(Ordering::SeqCst) != authorize_epoch;
+    let stale_grant = matches!(auth.cache, Some(true))
+        && (epoch_moved || !MASTER_WATCH_HEALTHY.load(Ordering::SeqCst));
+    let stale_revoke = matches!(
+        auth.persist,
+        Some(crate::registry::PeerInputAccess::Revoked)
+    ) && epoch_moved;
+    if stale_grant || stale_revoke {
         auth = InputAuthorization {
             cache: None,
             persist: None,
@@ -2432,9 +2444,43 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
     // llega por el stream); si fuera antes de suscribir, quedaría una ventana entre
     // reconciliar y suscribir por donde una revocación podría colarse sin verse.
     apply_master_input_revocation(state).await;
-    // Sana SÓLO tras suscribir Y reconciliar: recién ahora el stream cubre toda revocación
-    // futura y lo perdido ya se reconcilió, así que admitir entrada vuelve a ser seguro.
-    MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+    // La reconciliación de arranque recicla hasta ~1.5s y en ese lapso todavía no se polea
+    // `owner_changes`: si el servicio se cae (o es reemplazado) mientras tanto, su cambio de
+    // dueño queda buffereado en el stream. Re-sanar sin drenarlo abriría una ventana con la
+    // salud en `true` sobre un grant reconciliado contra un dueño que ya no es el actual, y
+    // otra tarea podría admitir entrada antes de que el `select!` procese la pérdida (misma
+    // carrera que el reemplazo directo, #3, pero en el arranque/retry). Con la salud aún en
+    // `false` se vacían acá los cambios de dueño ya disponibles; lo que decide re-sanar es la
+    // ÚLTIMA presencia vista. `now_or_never` no espera por los que todavía no llegaron (esos
+    // los cubre el `select!`).
+    let mut owner_present = true;
+    loop {
+        match owner_changes.next().now_or_never() {
+            // Nada más buffereado de inmediato: se decide con la última presencia vista.
+            None => break,
+            // El stream de dueño se cerró: a ciego y se sale del watch (como los brazos que
+            // cierran el watch); el reintento de `spawn_master_input_watch` reconectará.
+            Some(None) => {
+                MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
+            // El dueño desapareció: queda fail-closed; se sigue drenando por si después llega
+            // un reemplazo.
+            Some(Some(None)) => owner_present = false,
+            // Otro dueño ya buffereado: reconciliar de nuevo contra él y marcar presencia.
+            Some(Some(Some(_))) => {
+                apply_master_input_revocation(state).await;
+                owner_present = true;
+            }
+        }
+    }
+    // Sana SÓLO tras suscribir, reconciliar Y confirmar que el dueño sigue presente: recién
+    // ahora el stream cubre toda revocación futura y lo perdido ya se reconcilió, así que
+    // admitir entrada vuelve a ser seguro. Si lo último drenado fue una ausencia de dueño, la
+    // salud queda en `false` (fail-closed) y el `select!` espera a un dueño nuevo que la sane.
+    if owner_present {
+        MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+    }
     'watch: loop {
         tokio::select! {
             // `PermissionChanged`: lo de siempre. `None` ⇒ se cerró el stream (cayó la
@@ -2457,8 +2503,15 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
                     // compuerta en `admit_input_event` ya bloquea con salud=false, así que
                     // NO se toca `input_granted` acá (reconciliar sin servicio daría
                     // `Unavailable` y lo limpiaría de más; basta con cerrar la inyección).
+                    // Con la salud en `false` ya no se admite ningún `release`, así que un
+                    // botón que el par dejó apretado quedaría trabado en el escritorio: se
+                    // suelta acá. `request_injector_release_all` toma el candado, con lo que
+                    // el cleanup se serializa con la admisión (un press que pasó el chequeo de
+                    // salud=true queda antes de la suelta, o nunca ocurre porque ya lee
+                    // salud=false). La suelta es global (limitación del inyector compartido).
                     Some(None) => {
                         MASTER_WATCH_HEALTHY.store(false, Ordering::SeqCst);
+                        request_injector_release_all(state).await;
                     }
                     // Dueño → `Some`: el servicio volvió o fue reemplazado. Un reemplazo
                     // directo (otro dueño toma el nombre con `ReplaceExisting`) llega como
