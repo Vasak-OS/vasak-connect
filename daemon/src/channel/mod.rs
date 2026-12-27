@@ -2465,8 +2465,14 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
                 return Ok(());
             }
             // El dueño desapareció: queda fail-closed; se sigue drenando por si después llega
-            // un reemplazo.
-            Some(Some(None)) => owner_present = false,
+            // un reemplazo. Con la salud aún en `false` ya no se admite ningún `release`, así que
+            // un botón que el par dejó apretado quedaría trabado en el escritorio: se suelta acá,
+            // igual que el brazo vivo de pérdida de dueño. `request_injector_release_all` toma el
+            // candado, con lo que el cleanup se serializa con la admisión.
+            Some(Some(None)) => {
+                owner_present = false;
+                request_injector_release_all(state).await;
+            }
             // Otro dueño ya buffereado: reconciliar de nuevo contra él y marcar presencia.
             Some(Some(Some(_))) => {
                 apply_master_input_revocation(state).await;
@@ -2545,9 +2551,13 @@ async fn watch_master_input_once(state: &Arc<Mutex<State>>) -> Result<(), String
                                 // `store(false)`), como en los otros brazos.
                                 Some(None) => break 'watch,
                                 // El dueño desapareció: queda fail-closed; se sigue drenando por si
-                                // después llega un reemplazo.
+                                // después llega un reemplazo. Con la salud ya en `false` no se admite
+                                // ningún `release`, así que un botón que el par dejó apretado quedaría
+                                // trabado: se suelta acá, igual que el brazo vivo de pérdida de dueño
+                                // (el candado serializa el cleanup con la admisión).
                                 Some(Some(None)) => {
                                     dueno_presente = false;
+                                    request_injector_release_all(state).await;
                                 }
                                 // Otro dueño ya buffereado: reconciliar de nuevo contra él y marcar
                                 // presencia antes de volver a chequear si queda algo pendiente.
