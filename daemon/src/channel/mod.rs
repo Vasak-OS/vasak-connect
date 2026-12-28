@@ -3538,6 +3538,15 @@ pub async fn reap_second_screen(state: &Arc<Mutex<State>>, connection: &zbus::Co
         let mut guard = state.lock().await;
         guard.second_screen.reap().await
     };
+    // Si el recolector se adelanta a la espera de init y se lleva un helper que murió
+    // al arrancar, la rama `Died` de `confirm_screencast_started` nunca llega a avisarle
+    // al par (la espera ve `Gone`, que no notifica). Avisale también desde acá, como
+    // corte del lado del escritorio: así el teléfono no queda esperando el puerto sea
+    // cual sea la tarea que detecte la muerte. `reap` no corre para un stop que pidió el
+    // par, así que no se rompe el no-reenvío de ese caso.
+    if let Some(stopped) = &stopped {
+        notify_peer_screencast_stopped(state, &stopped.device_id, &stopped.id).await;
+    }
     finish_screencast_teardown(state, connection, stopped).await;
 }
 
