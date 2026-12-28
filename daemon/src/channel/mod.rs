@@ -5424,14 +5424,17 @@ mod tests {
         let check = await_screencast_startup(&state, "s1", Duration::from_millis(60)).await;
         let elapsed = started.elapsed();
 
+        let active = state.lock().await.second_screen.is_active();
+        // Limpieza ANTES de los asserts: si uno falla no queda el `sleep 30` huérfano.
+        let _ = state.lock().await.second_screen.stop().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+
         assert!(matches!(check, screencast::StartupCheck::Alive));
         assert!(
             elapsed < Duration::from_secs(1),
             "la espera respeta el plazo acotado: tardó {elapsed:?}"
         );
-        assert!(state.lock().await.second_screen.is_active());
-        // Limpieza: no dejar el `sleep 30` huérfano.
-        let _ = state.lock().await.second_screen.stop().await;
+        assert!(active);
     }
 
     #[tokio::test]
@@ -5462,5 +5465,33 @@ mod tests {
             "el arranque no puede dar éxito con el helper muerto"
         );
         assert!(!state.lock().await.second_screen.is_active());
+    }
+
+    #[tokio::test]
+    async fn si_el_helper_muere_en_el_arranque_se_avisa_al_par_con_screencast_stop() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "sleep 0.1\nexit 1"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let result = confirm_screencast_started(&state, &connection, "s1").await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+
+        assert!(result.is_err(), "el arranque falla con el helper muerto");
+        let mut stop_ids = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let Outbound::Send(Message::ScreencastStop { id }) = out {
+                stop_ids.push(id);
+            }
+        }
+        assert!(
+            stop_ids.iter().any(|id| id == "s1"),
+            "el par debe recibir ScreencastStop de s1; recibió: {stop_ids:?}"
+        );
     }
 }
