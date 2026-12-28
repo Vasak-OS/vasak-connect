@@ -7617,6 +7617,21 @@ mod tests {
             self.respuesta.load(Ordering::SeqCst)
         }
 
+        /// La re-lectura silenciosa del re-check en vivo ([`crate::permiso::recheck_input_master`]):
+        /// re-lee la decisión guardada sin preguntar ni auditar. El mock la mapea desde el mismo
+        /// `respuesta`/`pausa`/`consultas` que `check_permission` para conservar el conteo y las
+        /// ventanas de las pruebas del kill-switch: `true` → `"allowed"`, `false` → `"denied"`.
+        async fn query_permission(&self, _resource: &str) -> String {
+            self.consultas.fetch_add(1, Ordering::SeqCst);
+            let mut pausa = self.pausa.subscribe();
+            let _ = pausa.wait_for(|pausada| !*pausada).await;
+            if self.respuesta.load(Ordering::SeqCst) {
+                "allowed".to_string()
+            } else {
+                "denied".to_string()
+            }
+        }
+
         #[zbus(signal)]
         async fn permission_changed(
             emitter: &zbus::object_server::SignalEmitter<'_>,
