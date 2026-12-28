@@ -7,10 +7,10 @@
 //! (qué huella aceptar, qué marco rechazar, qué `Hello` es válido), vive en este
 //! módulo y no en el medio de un bucle de lectura.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::wire::{
-    self, BatteryStatus, DeviceKind, MediaAction, Message, PeerInfo, PowerAction, PROTOCOL_VERSION,
+    self, BatteryStatus, Capability, DeviceKind, MediaAction, Message, PeerInfo, PowerAction,
 };
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
@@ -184,13 +184,31 @@ pub fn evaluate_peer_cert(
     }
 }
 
+/// Versión de protocolo mínima que esta versión todavía entiende en el `Hello`.
+///
+/// Dejó de ser igualdad exacta: se acepta de este piso para arriba (hasta
+/// [`PROTOCOL_VERSION`] y más alto), y lo que una punta no comparta se resuelve por
+/// la negociación de capacidades (ver [`crate::wire::Capability`]) en vez de perder
+/// todo el canal. Es 5 porque el envelope de la sesión —enmarcado, `Hello`, pareo,
+/// portapapeles, batería, control de reproducción, energía y segunda pantalla— ya
+/// existía en la 5, así que un par en la 5 entiende todo lo que el escritorio le
+/// manda dentro del rango aceptado: la 6 sólo **suma** el control de entrada, que
+/// ahora se gatea por la capacidad [`Capability::Input`] (no por versión), y el
+/// `ScreencastOffer` que sólo el escritorio manda sigue con su propio gate de
+/// versión `>= 5`. Un par por debajo de la 5 no comparte suficiente contrato y se
+/// rechaza.
+pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u16 = 5;
+
 /// Si una versión de protocolo que anuncia el par es compatible con la nuestra.
 ///
-/// Hoy es igualdad exacta —hay una sola versión—; vive en su propia función para
-/// que, cuando haya más de una, la regla de compatibilidad quede en un solo
-/// lugar y no repartida por el código de red.
+/// Es un **piso**, no una igualdad: se acepta de [`MIN_COMPATIBLE_PROTOCOL_VERSION`]
+/// para arriba. Lo que una punta más vieja (o más nueva) no comparta se negocia por
+/// capacidad en el `Hello`, no descartando la conexión; así un teléfono en una
+/// versión anterior conserva todo el canal menos las funciones que su versión no
+/// trae. La regla vive en su propia función para quedar en un solo lugar y no
+/// repartida por el código de red.
 pub fn protocol_compatible(peer_version: u16) -> bool {
-    peer_version == PROTOCOL_VERSION
+    peer_version >= MIN_COMPATIBLE_PROTOCOL_VERSION
 }
 
 /// Por qué se rechaza el `Hello` de un par.
@@ -244,6 +262,27 @@ pub fn verify_hello(peer: &PeerInfo, tls_fingerprint: &str) -> Result<(), HelloE
         return Err(HelloError::FingerprintMismatch);
     }
     Ok(())
+}
+
+/// Si una capacidad quedó **negociada** entre las dos puntas: está tanto en las
+/// capacidades propias como en las que anunció el par.
+///
+/// Una función del canal está disponible sólo con el acuerdo de los dos lados; la
+/// que una sola punta anuncia no alcanza. Es la contracara de relajar el piso de
+/// versión ([`protocol_compatible`]): la versión abre el canal, la capacidad decide
+/// qué funciones se ofrecen, así a un par que no la conoce no se le ofrece algo que
+/// no entiende.
+///
+/// Decide **disponibilidad**, no autorización: que una capacidad esté negociada no
+/// saltea ninguna puerta posterior (pareo, permiso por capacidad, toggle por par);
+/// sólo dice si la función se ofrece. Una capacidad que un par forje, entonces, a lo
+/// sumo *ofrece* la función —ejecutarla sigue pasando por todas esas puertas—.
+pub fn capability_negotiated(
+    own: &BTreeSet<Capability>,
+    peer: &BTreeSet<Capability>,
+    capability: Capability,
+) -> bool {
+    own.contains(&capability) && peer.contains(&capability)
 }
 
 /// Cota de caracteres del nombre del par para lo que se le muestra a la persona.
@@ -738,6 +777,9 @@ pub fn parse_peer_txt(properties: &HashMap<String, String>) -> Option<PeerInfo> 
         kind,
         protocol_version,
         fingerprint,
+        // Las capacidades no viajan en el TXT de mDNS: se negocian en el `Hello`.
+        // Un par recién descubierto las trae vacías hasta que abre la sesión.
+        capabilities: BTreeSet::new(),
     })
 }
 
@@ -1058,6 +1100,7 @@ pub fn build_outgoing_offer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::PROTOCOL_VERSION;
 
     #[test]
     fn la_energia_actua_solo_si_esta_pareado_y_el_permiso_esta_concedido() {
@@ -1171,6 +1214,7 @@ mod tests {
             kind: DeviceKind::Phone,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: fingerprint.into(),
+            capabilities: BTreeSet::new(),
         }
     }
 
@@ -1285,9 +1329,13 @@ mod tests {
     }
 
     #[test]
-    fn solo_la_version_del_protocolo_propia_es_compatible() {
+    fn se_acepta_de_la_version_piso_para_arriba() {
+        // El piso dejó de ser igualdad: se acepta de MIN_COMPATIBLE para arriba (la
+        // propia y más altas), y se rechaza por debajo. qa cubre el resto.
+        assert!(protocol_compatible(MIN_COMPATIBLE_PROTOCOL_VERSION));
         assert!(protocol_compatible(PROTOCOL_VERSION));
-        assert!(!protocol_compatible(PROTOCOL_VERSION + 1));
+        assert!(protocol_compatible(PROTOCOL_VERSION + 1));
+        assert!(!protocol_compatible(MIN_COMPATIBLE_PROTOCOL_VERSION - 1));
     }
 
     #[test]
@@ -1296,12 +1344,14 @@ mod tests {
     }
 
     #[test]
-    fn un_hello_de_version_incompatible_se_rechaza() {
+    fn un_hello_por_debajo_del_piso_de_version_se_rechaza() {
         let mut p = peer("AA:BB");
-        p.protocol_version = PROTOCOL_VERSION + 1;
+        p.protocol_version = MIN_COMPATIBLE_PROTOCOL_VERSION - 1;
         assert_eq!(
             verify_hello(&p, "AA:BB"),
-            Err(HelloError::IncompatibleVersion(PROTOCOL_VERSION + 1))
+            Err(HelloError::IncompatibleVersion(
+                MIN_COMPATIBLE_PROTOCOL_VERSION - 1
+            ))
         );
     }
 
@@ -1313,6 +1363,84 @@ mod tests {
         );
         assert!(!HelloError::FingerprintMismatch.to_string().is_empty());
         assert!(HelloError::IncompatibleVersion(9).to_string().contains('9'));
+    }
+
+    #[test]
+    fn el_piso_de_version_es_la_5_y_la_propia_es_la_6() {
+        // Fija los números para que bajar o subir el piso sea una decisión explícita.
+        assert_eq!(MIN_COMPATIBLE_PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
+    }
+
+    #[test]
+    fn un_telefono_v5_sin_la_capacidad_input_conserva_el_canal() {
+        // Anterior al KVM: está por encima del piso y por debajo de la versión propia,
+        // y no anuncia ninguna capacidad. Su Hello se acepta (antes: igualdad exacta).
+        let mut p = peer("AA:BB");
+        p.protocol_version = 5;
+        p.capabilities = BTreeSet::new();
+        assert_eq!(verify_hello(&p, "aa:bb"), Ok(()));
+    }
+
+    #[test]
+    fn un_hello_de_una_version_mas_nueva_se_acepta() {
+        let mut p = peer("AA:BB");
+        p.protocol_version = PROTOCOL_VERSION + 1;
+        assert_eq!(verify_hello(&p, "AA:BB"), Ok(()));
+    }
+
+    #[test]
+    fn un_par_v4_por_debajo_del_piso_se_rechaza() {
+        let mut p = peer("AA:BB");
+        p.protocol_version = 4;
+        assert_eq!(
+            verify_hello(&p, "AA:BB"),
+            Err(HelloError::IncompatibleVersion(4))
+        );
+    }
+
+    #[test]
+    fn el_piso_relajado_no_afloja_la_ligadura_de_huella() {
+        // Aun con una versión aceptada (piso, propia, más nueva), una huella que no
+        // es la del TLS se rechaza: la segunda mitad de verify_hello sigue en pie.
+        for version in [5, PROTOCOL_VERSION, PROTOCOL_VERSION + 1] {
+            let mut p = peer("AA:BB");
+            p.protocol_version = version;
+            assert_eq!(
+                verify_hello(&p, "CC:DD"),
+                Err(HelloError::FingerprintMismatch),
+                "v{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn la_capacidad_se_negocia_solo_si_las_dos_puntas_la_anuncian() {
+        let con = BTreeSet::from([Capability::Input]);
+        let sin = BTreeSet::new();
+        assert!(capability_negotiated(&con, &con, Capability::Input));
+        assert!(!capability_negotiated(&con, &sin, Capability::Input));
+        assert!(!capability_negotiated(&sin, &con, Capability::Input));
+        assert!(!capability_negotiated(&sin, &sin, Capability::Input));
+    }
+
+    fn hello_json(capabilities: &str) -> String {
+        format!(
+            r#"{{"device_id":"abc","name":"Pixel","kind":"phone","protocol_version":6,"fingerprint":"AA:BB"{capabilities}}}"#
+        )
+    }
+
+    #[test]
+    fn un_hello_con_capacidades_desconocidas_las_descarta_y_conserva_las_conocidas() {
+        let json = hello_json(r#","capabilities":["input","foo"]"#);
+        let p: PeerInfo = serde_json::from_str(&json).expect("el Hello entero debe deserializar");
+        assert_eq!(p.capabilities, BTreeSet::from([Capability::Input]));
+    }
+
+    #[test]
+    fn un_hello_sin_el_campo_capacidades_deserializa_con_el_conjunto_vacio() {
+        let p: PeerInfo = serde_json::from_str(&hello_json("")).unwrap();
+        assert!(p.capabilities.is_empty());
     }
 
     fn txt_map(peer: &PeerInfo) -> HashMap<String, String> {
