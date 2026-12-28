@@ -3065,10 +3065,12 @@ async fn start_second_screen_stream(
 /// sobrevive el plazo entero, el arranque quedó bueno (`Alive`).
 ///
 /// La espera va acá, en la capa de canal, y no dentro del puente a propósito: el
-/// caller sostiene el candado del canal cruzando la llamada, y una espera dentro del
-/// método lo retendría todo el plazo. Sondear el primitivo inmediato y soltar el
-/// candado entre sondeos mantiene la ventana de lock mínima. Aparte, es probable sin
-/// Wayfire: sólo necesita el `state` y un helper falso.
+/// puente (`ScreencastBridge`) es un campo de `State` y no tiene acceso al `Mutex` que
+/// lo guarda, así que no puede tomar ni soltar el candado entre sondeos. Sólo expone el
+/// primitivo de un chequeo inmediato (`confirm_still_running`); la vigilancia acotada
+/// —tomar el candado para cada chequeo y soltarlo para dormir— tiene que vivir donde se
+/// puede lockear el `State`, que es esta capa. Así la ventana de lock queda mínima.
+/// Aparte, es probable sin Wayfire: sólo necesita el `state` y un helper falso.
 async fn await_screencast_startup(
     state: &Arc<Mutex<State>>,
     id: &str,
@@ -3113,6 +3115,11 @@ async fn confirm_screencast_started(
     match check {
         screencast::StartupCheck::Alive => Ok(()),
         screencast::StartupCheck::Died(stopped) => {
+            // El teléfono ya recibió el `ScreencastOffer` (paso 4), así que avisale que
+            // el flujo se cortó: si no, queda esperando un puerto de video que ya nadie
+            // va a abrir (recibiría conexión rechazada o EOF). Es la otra mitad del
+            // mismo caso #53: el helper que muere al arrancar.
+            notify_peer_screencast_stopped(state, &stopped.device_id, &stopped.id).await;
             finish_screencast_teardown(state, connection, Some(stopped)).await;
             Err("el helper de captura murió apenas arrancó".into())
         }
@@ -3409,6 +3416,17 @@ async fn finish_screencast_teardown(
     emit_second_screen_changed(connection, announced).await;
 }
 
+/// Le avisa al par (`device_id`) que su flujo de segunda pantalla `id` se cortó, con un
+/// `ScreencastStop`, para que deje de pintar la pantalla extendida. Es para los cortes
+/// que decide el escritorio —se cortó a mano, o el helper murió al arrancar—, nunca para
+/// el corte que pidió el propio par (ahí no se le reenvía su propio stop).
+async fn notify_peer_screencast_stopped(state: &Arc<Mutex<State>>, device_id: &str, id: &str) {
+    let guard = state.lock().await;
+    if let Some(ch) = guard.channel.as_ref() {
+        ch.send_to(device_id, Message::ScreencastStop { id: id.to_string() });
+    }
+}
+
 /// Arranca una segunda pantalla pedida desde el escritorio (el método de D-Bus
 /// `start_second_screen`, p. ej. un botón del panel) hacia un par pareado y
 /// conectado. Dos protecciones, para que no la dispare cualquier código del webview
@@ -3490,17 +3508,7 @@ pub async fn stop_second_screen(state: &Arc<Mutex<State>>) -> bool {
     }
     // Avisarle al teléfono que se cortó desde el escritorio para que deje de
     // pintar la pantalla extendida.
-    {
-        let guard = state.lock().await;
-        if let Some(ch) = guard.channel.as_ref() {
-            ch.send_to(
-                &stopped.device_id,
-                Message::ScreencastStop {
-                    id: stopped.id.clone(),
-                },
-            );
-        }
-    }
+    notify_peer_screencast_stopped(state, &stopped.device_id, &stopped.id).await;
     if let Some(connection) = connection {
         let announced = { state.lock().await.second_screen.state() };
         emit_second_screen_changed(&connection, announced).await;
