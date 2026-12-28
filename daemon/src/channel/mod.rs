@@ -7593,6 +7593,14 @@ mod tests {
         pausa: Arc<tokio::sync::watch::Sender<bool>>,
         /// Cuántas veces entró `CheckPermission` (conteo de consultas en vuelo o hechas).
         consultas: Arc<std::sync::atomic::AtomicUsize>,
+        /// Cuántas veces entró `CheckPermission` (la consulta que PUEDE preguntar y auditar).
+        /// Aparte de `consultas`, que cuenta ambas.
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+        /// Cuántas veces entró `QueryPermission` (la re-lectura silenciosa).
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+        /// Mientras valga `true`, `QueryPermission` contesta `"unknown"` (sin decisión
+        /// guardada) en vez de mapear `respuesta`.
+        desconocido: Arc<std::sync::atomic::AtomicBool>,
         /// Segundo dueño del nombre, tras un reemplazo directo
         /// ([`BusDePermisos::reemplazar_dueno`]); se mantiene vivo hasta soltarse el bus.
         reemplazo: Option<zbus::Connection>,
@@ -7605,12 +7613,16 @@ mod tests {
         respuesta: Arc<std::sync::atomic::AtomicBool>,
         pausa: Arc<tokio::sync::watch::Sender<bool>>,
         consultas: Arc<std::sync::atomic::AtomicUsize>,
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+        desconocido: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[zbus::interface(name = "ar.net.vasak.os.Permissions")]
     impl PermisosFalso {
         async fn check_permission(&self, _resource: &str, _detail: &str) -> bool {
             self.consultas.fetch_add(1, Ordering::SeqCst);
+            self.checks.fetch_add(1, Ordering::SeqCst);
             // Si está en pausa, no contesta hasta que se la levante (sin dormir a ciegas).
             let mut pausa = self.pausa.subscribe();
             let _ = pausa.wait_for(|pausada| !*pausada).await;
@@ -7623,8 +7635,12 @@ mod tests {
         /// ventanas de las pruebas del kill-switch: `true` → `"allowed"`, `false` → `"denied"`.
         async fn query_permission(&self, _resource: &str) -> String {
             self.consultas.fetch_add(1, Ordering::SeqCst);
+            self.queries.fetch_add(1, Ordering::SeqCst);
             let mut pausa = self.pausa.subscribe();
             let _ = pausa.wait_for(|pausada| !*pausada).await;
+            if self.desconocido.load(Ordering::SeqCst) {
+                return "unknown".to_string();
+            }
             if self.respuesta.load(Ordering::SeqCst) {
                 "allowed".to_string()
             } else {
@@ -7669,6 +7685,9 @@ mod tests {
                 respuesta: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pausa: Arc::new(tokio::sync::watch::channel(false).0),
                 consultas: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                checks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                desconocido: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 reemplazo: None,
                 direccion: String::new(),
                 _dir: dir,
@@ -7702,6 +7721,9 @@ mod tests {
         let respuesta = Arc::new(std::sync::atomic::AtomicBool::new(respuesta));
         let pausa = Arc::new(tokio::sync::watch::channel(false).0);
         let consultas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let desconocido = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let servicio = zbus::connection::Builder::address(direccion.as_str())
             .unwrap()
             .name("ar.net.vasak.os.Permissions")
@@ -7715,6 +7737,9 @@ mod tests {
                     respuesta: respuesta.clone(),
                     pausa: pausa.clone(),
                     consultas: consultas.clone(),
+                    checks: checks.clone(),
+                    queries: queries.clone(),
+                    desconocido: desconocido.clone(),
                 },
             )
             .unwrap()
@@ -7728,6 +7753,9 @@ mod tests {
             respuesta,
             pausa,
             consultas,
+            checks,
+            queries,
+            desconocido,
             reemplazo: None,
             direccion,
             _dir: dir,
@@ -8023,6 +8051,67 @@ mod tests {
                 InputPermission::Unavailable
             );
         }
+    }
+
+    #[tokio::test]
+    async fn el_recheck_en_vivo_lee_en_silencio_y_nunca_pregunta_ni_audita() {
+        // El silencio: el re-check disparado por `PermissionChanged` usa `QueryPermission`
+        // (re-lee la decisión guardada) y NO `CheckPermission` (que puede abrir un diálogo y
+        // deja rastro de auditoría). Se afirma sobre contadores separados del mock.
+        let _env = ENV_LOCK.lock().await;
+        for concede in [true, false] {
+            let bus = bus_de_permisos(Some(concede)).await;
+            let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+            apply_master_input_revocation(&state).await;
+
+            assert_eq!(
+                bus.checks.load(Ordering::SeqCst),
+                0,
+                "el re-check NO puede llamar a CheckPermission: preguntaría y auditaría (concede={concede})"
+            );
+            assert!(
+                bus.queries.load(Ordering::SeqCst) >= 1,
+                "el re-check debía re-leer con QueryPermission (concede={concede})"
+            );
+            drop(bus);
+        }
+    }
+
+    #[tokio::test]
+    async fn el_recheck_con_decision_desconocida_corta_sin_revocar_al_par() {
+        // `unknown` = el servicio no tiene decisión guardada: no es un «no» del usuario.
+        // Corta fail-closed (cache `None`, el hot path no inyecta) pero NO lo trata como
+        // denegado: no deja el cache en `Some(false)` ni toca el registro por par.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_desconocido(true);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        let antes = state.lock().await.registry.peer_input_access("a");
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "`unknown` corta como no disponible (`None`), no como denegado (`Some(false)`)"
+        );
+        assert_eq!(cache_de(&state, "b").await, None);
+        assert!(se_pidio_soltar(&release), "corta: se sueltan los botones");
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            antes,
+            "no se persiste una revocación por par"
+        );
+        assert_ne!(antes, crate::registry::PeerInputAccess::Revoked);
+        assert_eq!(bus.checks.load(Ordering::SeqCst), 0);
+        // Contraste: `denied` sí es un «no» explícito y deja `Some(false)`.
+        bus.set_desconocido(false);
+        bus.set_respuesta(false);
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        apply_master_input_revocation(&state).await;
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        drop(bus);
     }
 
     #[tokio::test]
@@ -8622,6 +8711,11 @@ mod tests {
             self.respuesta.store(concede, Ordering::SeqCst);
         }
 
+        /// Hace que `QueryPermission` conteste `"unknown"` (sin decisión guardada).
+        fn set_desconocido(&self, desconocido: bool) {
+            self.desconocido.store(desconocido, Ordering::SeqCst);
+        }
+
         /// El servicio se cae con el bus VIVO: suelta el nombre `ar.net.vasak.os.Permissions`
         /// (el dueño pasa a `None`), como un `systemctl restart` de `vasak-permissions`.
         /// El stream de señales del suscriptor NO se cierra (sigue conectado al bus).
@@ -8667,6 +8761,9 @@ mod tests {
                         respuesta: self.respuesta.clone(),
                         pausa: self.pausa.clone(),
                         consultas: self.consultas.clone(),
+                        checks: self.checks.clone(),
+                        queries: self.queries.clone(),
+                        desconocido: self.desconocido.clone(),
                     },
                 )
                 .unwrap()
