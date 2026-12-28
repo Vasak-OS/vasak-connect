@@ -153,6 +153,23 @@ const SCREENCAST_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// valida para no reservar sin límite si se corrompe).
 const MAX_SCREENCAST_FRAME: usize = 16 * 1024 * 1024;
 
+/// Plazo de la espera de init acotada del helper de captura: tras armar el flujo se
+/// vigila, hasta este plazo, que el helper no muera antes de dar el arranque por
+/// bueno. Cierra el hueco que la comprobación inmediata dejaba abierto —un helper
+/// que muere **justo después** del chequeo (un exec que falla, la captura de Wayland
+/// que no arranca)—, por el que D-Bus podía reportar éxito aunque el flujo nunca
+/// transmitiera. No confirma que lleguen marcos: nadie lee el stdout del helper hasta
+/// que el teléfono se conecta, así que la única señal disponible acá es que el
+/// proceso haya sobrevivido el arranque. Un helper que muera más tarde lo levantan
+/// [`screencast::ScreencastBridge::reap`] o la tarea que sirve.
+const SCREENCAST_STARTUP_GRACE: Duration = Duration::from_millis(250);
+
+/// Cada cuánto se vuelve a mirar al helper dentro de [`SCREENCAST_STARTUP_GRACE`]. El
+/// candado del canal se re-toma sólo para un `try_wait` no bloqueante y se suelta
+/// para dormir entre un sondeo y el siguiente, así la espera **no** retiene el estado
+/// del canal mientras transcurre el plazo.
+const SCREENCAST_STARTUP_POLL: Duration = Duration::from_millis(25);
+
 /// Rango admitido para el lado de la salida headless de la segunda pantalla, en
 /// píxeles. El pedido llega de la red (el teléfono) o de un método D-Bus local, y
 /// las dimensiones terminan en `wayfire/create-headless-output`: sin acotarlas, un
@@ -3018,16 +3035,18 @@ async fn start_second_screen_stream(
         return Err(err);
     }
 
-    // 4.5) Confirmar que el helper no murió apenas arrancó antes de dar éxito: que el
+    // 4.5) Confirmar que el helper no murió al arrancar antes de dar éxito: que el
     //      `spawn` haya andado no garantiza que el proceso siga vivo (un exec que
-    //      falla, un helper que sale enseguida). Es una comprobación inmediata, sin
-    //      espera: no prueba que la captura funcione ni que lleguen marcos —en este
-    //      corte la captura es un stub que falla a propósito, y un helper que muere
-    //      más tarde lo levanta el recolector o la tarea que sirve, que emiten el
-    //      cambio de estado—, pero cierra el caso de «el arranque devolvió éxito con
-    //      el helper ya muerto», que es lo que haría que la vía de D-Bus reportara
-    //      éxito en falso. Si murió, se limpia (destruye la salida, emite el estado)
-    //      y se devuelve el error.
+    //      falla, un helper que sale enseguida). Es una espera **acotada** (ver
+    //      [`SCREENCAST_STARTUP_GRACE`]): vigila al helper por un plazo corto, así
+    //      caza también al que muere justo después del primer chequeo —el hueco que
+    //      la comprobación inmediata dejaba abierto—. No prueba que la captura
+    //      funcione ni que lleguen marcos —en este corte la captura es un stub que
+    //      falla a propósito, y un helper que muere más tarde lo levanta el recolector
+    //      o la tarea que sirve, que emiten el cambio de estado—, pero cierra el caso
+    //      de «el arranque devolvió éxito con el helper ya muerto», que es lo que haría
+    //      que la vía de D-Bus reportara éxito en falso. Si murió, se limpia (destruye
+    //      la salida, emite el estado) y se devuelve el error.
     confirm_screencast_started(state, connection, &id).await?;
 
     // 5) Quedó activa: avisar por D-Bus para que el panel la muestre.
@@ -3037,25 +3056,70 @@ async fn start_second_screen_stream(
     Ok(())
 }
 
+/// Vigila, con un plazo acotado, que el helper del flujo `id` no muera apenas
+/// arranca. Sondea el estado del puente ([`screencast::ScreencastBridge::confirm_still_running`])
+/// re-tomando el candado del canal sólo para cada comprobación inmediata y soltándolo
+/// para dormir entre un sondeo y el siguiente: así la espera **no** retiene el candado
+/// mientras transcurre el plazo. Corta apenas detecta que el helper murió (`Died`) o
+/// que el flujo ya no está (`Gone`, por el recolector o un corte concurrente); si
+/// sobrevive el plazo entero, el arranque quedó bueno (`Alive`).
+///
+/// La espera va acá, en la capa de canal, y no dentro del puente a propósito: el
+/// puente (`ScreencastBridge`) es un campo de `State` y no tiene acceso al `Mutex` que
+/// lo guarda, así que no puede tomar ni soltar el candado entre sondeos. Sólo expone el
+/// primitivo de un chequeo inmediato (`confirm_still_running`); la vigilancia acotada
+/// —tomar el candado para cada chequeo y soltarlo para dormir— tiene que vivir donde se
+/// puede lockear el `State`, que es esta capa. Así la ventana de lock queda mínima.
+/// Aparte, es probable sin Wayfire: sólo necesita el `state` y un helper falso.
+async fn await_screencast_startup(
+    state: &Arc<Mutex<State>>,
+    id: &str,
+    grace: Duration,
+) -> screencast::StartupCheck {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        let check = {
+            let mut guard = state.lock().await;
+            guard.second_screen.confirm_still_running(id).await
+        };
+        // `Died`/`Gone` son definitivos; sólo `Alive` sigue vigilando hasta el plazo.
+        if !matches!(check, screencast::StartupCheck::Alive) {
+            return check;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return screencast::StartupCheck::Alive;
+        }
+        // Dormir sin el candado, hasta el próximo sondeo o el plazo, lo que llegue
+        // antes, para no pasarse del `deadline`.
+        let next = (now + SCREENCAST_STARTUP_POLL).min(deadline);
+        tokio::time::sleep_until(next).await;
+    }
+}
+
 /// Paso 4.5 de [`start_second_screen_stream`], aparte para poder probarlo sin
-/// Wayfire: confirma que el flujo `id` sigue vivo tras armarlo. Si el helper murió se
-/// termina la limpieza y se devuelve el error; si el flujo ya no está (lo quitó el
-/// recolector o un corte concurrente, que ya limpiaron) no se repite el teardown pero
-/// el arranque **también** falla, para no dar éxito con la pantalla inactiva.
+/// Wayfire: confirma que el flujo `id` sobrevivió el arranque. Espera de forma
+/// acotada ([`await_screencast_startup`]) para cazar también al helper que muere justo
+/// después del primer chequeo. Si el helper murió se termina la limpieza y se devuelve
+/// el error; si el flujo ya no está (lo quitó el recolector o un corte concurrente, que
+/// ya limpiaron) no se repite el teardown pero el arranque **también** falla, para no
+/// dar éxito con la pantalla inactiva.
 async fn confirm_screencast_started(
     state: &Arc<Mutex<State>>,
     connection: &zbus::Connection,
     id: &str,
 ) -> Result<(), String> {
-    let check = {
-        let mut guard = state.lock().await;
-        guard.second_screen.confirm_still_running(id).await
-    };
+    let check = await_screencast_startup(state, id, SCREENCAST_STARTUP_GRACE).await;
     // El flujo ausente (`Gone`) ya lo limpió quien lo quitó: no se repite el
     // teardown, pero el arranque falla igual.
     match check {
         screencast::StartupCheck::Alive => Ok(()),
         screencast::StartupCheck::Died(stopped) => {
+            // El teléfono ya recibió el `ScreencastOffer` (paso 4), así que avisale que
+            // el flujo se cortó: si no, queda esperando un puerto de video que ya nadie
+            // va a abrir (recibiría conexión rechazada o EOF). Es la otra mitad del
+            // mismo caso #53: el helper que muere al arrancar.
+            notify_peer_screencast_stopped(state, &stopped.device_id, &stopped.id).await;
             finish_screencast_teardown(state, connection, Some(stopped)).await;
             Err("el helper de captura murió apenas arrancó".into())
         }
@@ -3352,6 +3416,17 @@ async fn finish_screencast_teardown(
     emit_second_screen_changed(connection, announced).await;
 }
 
+/// Le avisa al par (`device_id`) que su flujo de segunda pantalla `id` se cortó, con un
+/// `ScreencastStop`, para que deje de pintar la pantalla extendida. Es para los cortes
+/// que decide el escritorio —se cortó a mano, o el helper murió al arrancar—, nunca para
+/// el corte que pidió el propio par (ahí no se le reenvía su propio stop).
+async fn notify_peer_screencast_stopped(state: &Arc<Mutex<State>>, device_id: &str, id: &str) {
+    let guard = state.lock().await;
+    if let Some(ch) = guard.channel.as_ref() {
+        ch.send_to(device_id, Message::ScreencastStop { id: id.to_string() });
+    }
+}
+
 /// Arranca una segunda pantalla pedida desde el escritorio (el método de D-Bus
 /// `start_second_screen`, p. ej. un botón del panel) hacia un par pareado y
 /// conectado. Dos protecciones, para que no la dispare cualquier código del webview
@@ -3433,17 +3508,7 @@ pub async fn stop_second_screen(state: &Arc<Mutex<State>>) -> bool {
     }
     // Avisarle al teléfono que se cortó desde el escritorio para que deje de
     // pintar la pantalla extendida.
-    {
-        let guard = state.lock().await;
-        if let Some(ch) = guard.channel.as_ref() {
-            ch.send_to(
-                &stopped.device_id,
-                Message::ScreencastStop {
-                    id: stopped.id.clone(),
-                },
-            );
-        }
-    }
+    notify_peer_screencast_stopped(state, &stopped.device_id, &stopped.id).await;
     if let Some(connection) = connection {
         let announced = { state.lock().await.second_screen.state() };
         emit_second_screen_changed(&connection, announced).await;
@@ -3473,6 +3538,15 @@ pub async fn reap_second_screen(state: &Arc<Mutex<State>>, connection: &zbus::Co
         let mut guard = state.lock().await;
         guard.second_screen.reap().await
     };
+    // Si el recolector se adelanta a la espera de init y se lleva un helper que murió
+    // al arrancar, la rama `Died` de `confirm_screencast_started` nunca llega a avisarle
+    // al par (la espera ve `Gone`, que no notifica). Avisale también desde acá, como
+    // corte del lado del escritorio: así el teléfono no queda esperando el puerto sea
+    // cual sea la tarea que detecte la muerte. `reap` no corre para un stop que pidió el
+    // par, así que no se rompe el no-reenvío de ese caso.
+    if let Some(stopped) = &stopped {
+        notify_peer_screencast_stopped(state, &stopped.device_id, &stopped.id).await;
+    }
     finish_screencast_teardown(state, connection, stopped).await;
 }
 
@@ -5316,5 +5390,155 @@ mod tests {
             result,
             SessionRegistration::Admitted { paired: true }
         ));
+    }
+
+    // ── Segunda pantalla: espera acotada de init del helper ─────────────────
+
+    #[tokio::test]
+    async fn un_helper_que_muere_poco_despues_de_arrancar_falla_el_arranque() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        // Vivo en el primer chequeo, muerto a los 200 ms: el hueco del chequeo único.
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "sleep 0.2\nexit 1"),
+        );
+        let (state, _rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let check = await_screencast_startup(&state, "s1", Duration::from_secs(2)).await;
+
+        assert!(
+            matches!(check, screencast::StartupCheck::Died(_)),
+            "el helper murió dentro del plazo: tiene que reportarse como muerto"
+        );
+        assert!(
+            !state.lock().await.second_screen.is_active(),
+            "el flujo con el helper muerto no queda activo"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_helper_vivo_sobrevive_el_plazo_y_la_espera_no_cuelga() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (state, _rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let started = std::time::Instant::now();
+        let check = await_screencast_startup(&state, "s1", Duration::from_millis(60)).await;
+        let elapsed = started.elapsed();
+
+        let active = state.lock().await.second_screen.is_active();
+        // Limpieza ANTES de los asserts: si uno falla no queda el `sleep 30` huérfano.
+        let _ = state.lock().await.second_screen.stop().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+
+        assert!(matches!(check, screencast::StartupCheck::Alive));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "la espera respeta el plazo acotado: tardó {elapsed:?}"
+        );
+        assert!(active);
+    }
+
+    #[tokio::test]
+    async fn sin_flujo_arrancado_la_espera_de_init_devuelve_gone() {
+        let (state, _rx) = state_with_paired_session(7);
+
+        let check = await_screencast_startup(&state, "s1", Duration::from_millis(60)).await;
+
+        assert!(matches!(check, screencast::StartupCheck::Gone));
+    }
+
+    #[tokio::test]
+    async fn confirmar_el_arranque_falla_si_el_helper_muere_poco_despues() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "sleep 0.1\nexit 1"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, _rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let result = confirm_screencast_started(&state, &connection, "s1").await;
+
+        assert!(
+            result.is_err(),
+            "el arranque no puede dar éxito con el helper muerto"
+        );
+        assert!(!state.lock().await.second_screen.is_active());
+    }
+
+    #[tokio::test]
+    async fn si_el_helper_muere_en_el_arranque_se_avisa_al_par_con_screencast_stop() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "sleep 0.1\nexit 1"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        let result = confirm_screencast_started(&state, &connection, "s1").await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+
+        assert!(result.is_err(), "el arranque falla con el helper muerto");
+        let mut stop_ids = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let Outbound::Send(Message::ScreencastStop { id }) = out {
+                stop_ids.push(id);
+            }
+        }
+        assert!(
+            stop_ids.iter().any(|id| id == "s1"),
+            "el par debe recibir ScreencastStop de s1; recibió: {stop_ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn el_recolector_avisa_al_par_con_screencast_stop_si_se_lleva_un_helper_muerto() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exit 1"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        // El helper sale enseguida; se recolecta con reintentos acotados hasta que el
+        // flujo deje de estar activo, sin depender de cuánto tarde en morir.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while state.lock().await.second_screen.is_active() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "el recolector no se llevó el helper muerto a tiempo"
+            );
+            reap_second_screen(&state, &connection).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+
+        assert!(!state.lock().await.second_screen.is_active());
+        let mut stop_ids = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let Outbound::Send(Message::ScreencastStop { id }) = out {
+                stop_ids.push(id);
+            }
+        }
+        assert!(
+            stop_ids.iter().any(|id| id == "s1"),
+            "el recolector debe avisar al par con ScreencastStop de s1; recibió: {stop_ids:?}"
+        );
     }
 }
