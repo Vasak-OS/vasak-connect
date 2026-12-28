@@ -5503,4 +5503,42 @@ mod tests {
             "el par debe recibir ScreencastStop de s1; recibió: {stop_ids:?}"
         );
     }
+
+    #[tokio::test]
+    async fn el_recolector_avisa_al_par_con_screencast_stop_si_se_lleva_un_helper_muerto() {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exit 1"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        start_bridge(&mut *state.lock().await, 7);
+
+        // El helper sale enseguida; se recolecta con reintentos acotados hasta que el
+        // flujo deje de estar activo, sin depender de cuánto tarde en morir.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while state.lock().await.second_screen.is_active() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "el recolector no se llevó el helper muerto a tiempo"
+            );
+            reap_second_screen(&state, &connection).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+
+        assert!(!state.lock().await.second_screen.is_active());
+        let mut stop_ids = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let Outbound::Send(Message::ScreencastStop { id }) = out {
+                stop_ids.push(id);
+            }
+        }
+        assert!(
+            stop_ids.iter().any(|id| id == "s1"),
+            "el recolector debe avisar al par con ScreencastStop de s1; recibió: {stop_ids:?}"
+        );
+    }
 }
