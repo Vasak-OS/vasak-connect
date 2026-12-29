@@ -322,10 +322,19 @@ impl Registry {
     }
 
     /// El estado de acceso a la entrada (KVM) por par. `Unset` (apagado) para un
-    /// par sin entrada o sin el campo —que es el default de la migración—.
+    /// par sin entrada, sin el campo —el default de la migración— o **sin pareo**:
+    /// filtra por huella no vacía igual que [`set_peer_input_access`], así que una
+    /// entrada que quedó sólo para conservar su estado a través de un re-pareo (huella
+    /// vacía, ver [`unpin_peer`]) se lee como `Unset`. Esto mantiene el contrato de
+    /// sólo-lectura del getter de D-Bus —«sin pareo → unset»— sin perder el estado:
+    /// el valor guardado vuelve a leerse en cuanto el par se re-parea (huella de
+    /// nuevo no vacía). El gate de entrada no se apoya en esto para bloquear a un par
+    /// desapareado: lo hace por su `session.paired`, que `unpin_peer` deja en `false`
+    /// bajo el mismo candado.
     pub fn peer_input_access(&self, device_id: &str) -> PeerInputAccess {
         self.peers
             .get(device_id)
+            .filter(|peer| !peer.fingerprint.is_empty())
             .map(|peer| peer.input_access)
             .unwrap_or_default()
     }
@@ -622,6 +631,29 @@ mod tests {
         assert_eq!(
             registry.peer_input_access("par-1"),
             PeerInputAccess::Revoked
+        );
+    }
+
+    #[test]
+    fn un_par_desapareado_se_lee_sin_pareo_y_el_estado_guardado_reaparece_al_reparear() {
+        let mut registry = Registry::default();
+        registry.pin_peer("par-1", "laptop", "AA:BB", "t1");
+        assert!(registry.set_peer_input_access("par-1", PeerInputAccess::Granted));
+        assert_eq!(
+            registry.peer_input_access("par-1"),
+            PeerInputAccess::Granted
+        );
+
+        // Contrato del getter: sin pareo -> `Unset`, aunque la entrada (con su
+        // `input_access`) siga guardada.
+        assert!(registry.unpin_peer("par-1"));
+        assert_eq!(registry.peer_input_access("par-1"), PeerInputAccess::Unset);
+
+        // Al re-parear (huella otra vez no vacía) el estado guardado vuelve a leerse.
+        registry.pin_peer("par-1", "laptop", "CC:DD", "t2");
+        assert_eq!(
+            registry.peer_input_access("par-1"),
+            PeerInputAccess::Granted
         );
     }
 }
