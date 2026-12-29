@@ -1,115 +1,179 @@
-//! Quién llama al toggle de entrada (KVM) por par.
+//! Quién puede llamar a los métodos sensibles del bus de **sesión** de Connect.
 //!
-//! El toggle `enable_input`/`revoke_input` vive en el bus de **sesión**, donde
-//! cualquier proceso de la sesión puede invocar cualquier método. Para el
-//! control de puntero y teclado eso es demasiado: un proceso cualquiera de la
-//! sesión no debería poder volver a habilitarse el KVM que la persona apagó. Así
-//! que el toggle se cierra a una lista chica de binarios de sistema —la UI que
-//! ofrece ese interruptor— identificados por la ruta del ejecutable detrás del
-//! pid, no por nombre ni por nada que el llamante controle.
+//! El servicio vive en el bus de sesión, donde cualquier proceso de la sesión
+//! puede invocar cualquier método. Para los métodos que cruzan una frontera de
+//! confianza —el toggle del KVM por par, el pareo, lanzar apps del teléfono— eso
+//! es demasiado: un proceso cualquiera no debería poder volver a habilitarse el
+//! KVM que la persona apagó, ni completar un pareo, ni manejar el teléfono. Esos
+//! métodos se cierran a una lista chica de binarios de sistema —la UI que ofrece
+//! la función— identificados por la ruta del ejecutable detrás del pid, no por
+//! nombre ni por nada que el llamante controle.
 //!
 //! El patrón —pid por D-Bus, `pidfd` para fijar el proceso antes de leer su
 //! ejecutable (anti-TOCTOU) y después `/proc/<pid>/exe`— es el de
 //! `vasak-permissions` (`daemon/src/identity.rs`, `caller_of`). Acá alcanza con
 //! la ruta: no se guarda ninguna decisión, sólo se deja pasar o no.
 //!
-//! La **decisión** verificable ([`is_authorized_toggle_caller`], [`decide`]) vive
-//! acá, con sus pruebas. La **resolución** del pid a la ruta (glue de bus/`pidfd`/
+//! La **decisión** verificable ([`CallerPolicy::is_allowed`], [`CallerPolicy::decide`])
+//! vive acá, con sus pruebas. La **resolución** del pid a la ruta (glue de bus/`pidfd`/
 //! `/proc`, no testeable sin un proceso real) vive en [`resolve`] y se excluye de
 //! la cobertura, con el mismo criterio que `instancia_unica.rs`.
+//!
+//! Para los métodos que **todavía no tienen UI** que los llame, el cierre no es una
+//! allowlist (no hay a quién dejar pasar) sino un deny-all: [`unavailable`], un
+//! feature-gate fail-closed que los deja fuera de servicio hasta que aterrice su
+//! consumidor y se les ponga una política. Fijar una allowlist a un llamante que
+//! no existe no se puede; negar entero sí, y es lo honesto.
 
 use std::path::{Path, PathBuf};
 
 use zbus::fdo::Error as FdoError;
 
 mod resolve;
-pub use resolve::authorize_toggle_caller;
+pub use resolve::authorize_caller;
 
-/// Los únicos binarios que pueden voltear el toggle de entrada por par.
+/// Una política de llamante: qué frontera protege y qué ejecutables la cruzan.
 ///
-/// Es la UI que muestra ese interruptor: el escritorio (su menú de paneles) y
-/// la pantalla de configuración. Cualquier otro llamante del bus de sesión se
-/// rechaza. La comparación es contra la ruta absoluta instalada y nada más
-/// —igual que el registro del agente en `vasak-permissions`—: emparejar por
-/// nombre de archivo dejaría que una copia en la carpeta de la persona se
-/// colara.
+/// La comparación es contra la **ruta absoluta instalada** y nada más —igual que el
+/// registro del agente en `vasak-permissions`—: emparejar por nombre de archivo
+/// dejaría que una copia en la carpeta de la persona se colara.
 ///
-/// INVARIANTE DE EMPAQUETADO: estas dos rutas se instalan como **archivos
+/// INVARIANTE DE EMPAQUETADO: las rutas de `allowed` se instalan como **archivos
 /// regulares** exactamente ahí. `/proc/<pid>/exe` devuelve el ejecutable que el
 /// kernel arma ya resuelto, así que si una receta futura volviera una de ellas un
 /// symlink (a `/usr/lib/...` o a un wrapper), la ruta leída sería el destino y no
 /// coincidiría: se negaría a la UI **real** —una regresión de disponibilidad
-/// fail-closed, no un hueco de seguridad—. Si eso cambia, se ajusta esta lista o
-/// se compara por prefijo (como `SYSTEM_PREFIXES` en `vasak-permissions`).
-const AUTHORIZED_TOGGLE_CALLERS: [&str; 2] = ["/usr/bin/vasak-desktop", "/usr/bin/vasak-settings"];
-
-/// Si la ruta de un ejecutable puede voltear el toggle de entrada por par.
-///
-/// Función pura sobre la ruta ya resuelta: la parte verificable del cierre. La
-/// resolución del pid a la ruta (anti-TOCTOU) es aparte y vive en [`resolve`],
-/// que no se puede probar sin un proceso real.
-pub fn is_authorized_toggle_caller(path: &Path) -> bool {
-    AUTHORIZED_TOGGLE_CALLERS
-        .iter()
-        .any(|allowed| path == Path::new(allowed))
+/// fail-closed, no un hueco de seguridad—. Si eso cambia, se ajusta la lista o se
+/// compara por prefijo (como `SYSTEM_PREFIXES` en `vasak-permissions`).
+pub struct CallerPolicy {
+    /// Frase que nombra lo que se protege, para el log y el mensaje de rechazo.
+    boundary: &'static str,
+    /// Rutas absolutas instaladas de los binarios autorizados.
+    allowed: &'static [&'static str],
 }
 
-/// Decide si un llamante ya resuelto puede voltear el toggle de entrada por par.
+/// La UI que ofrece el interruptor KVM por par (`enable_input`/`revoke_input`).
 ///
-/// Función **pura y sin efectos** sobre la ruta ya resuelta (o el fallo de
-/// resolución): es la decisión del guard aislada del glue, incluido el
-/// fail-closed. Un fallo de resolución (`Err`) se niega igual que una ruta no
-/// autorizada —nunca se da por autorizado lo que no se pudo verificar—. El
-/// logging queda en [`authorize_toggle_caller`] para que esta función se pueda
-/// probar sin él.
-pub(crate) fn decide(resolved: Result<PathBuf, String>) -> Result<(), FdoError> {
-    match resolved {
-        Ok(path) if is_authorized_toggle_caller(&path) => Ok(()),
-        Ok(path) => Err(FdoError::AccessDenied(format!(
-            "{} no puede cambiar el acceso a la entrada por par",
-            path.display()
-        ))),
-        Err(_) => Err(FdoError::AccessDenied(
-            "no se pudo identificar a quien llama al toggle de entrada".into(),
-        )),
+/// Sólo el escritorio: su menú de paneles es quien muestra el toggle. `vasak-settings`
+/// sí consume Connect (el registro de dispositivos, ver [`REGISTRY_UI`]), pero **no**
+/// llama a `enable_input`/`revoke_input` (verificado), así que no va en esta lista
+/// aunque antes figurara —era más amplio que el consumidor real del toggle—.
+pub const INPUT_TOGGLE: CallerPolicy = CallerPolicy {
+    boundary: "el acceso a la entrada (KVM) por par",
+    allowed: &["/usr/bin/vasak-desktop"],
+};
+
+/// La UI de Connect para el pareo y las apps del teléfono (`confirm_pairing`,
+/// `request_pairing`, `launch_app`, `stop_app`). Mismo consumidor vivo: el escritorio.
+pub const CONNECT_UI: CallerPolicy = CallerPolicy {
+    boundary: "el pareo y las apps de Connect",
+    allowed: &["/usr/bin/vasak-desktop"],
+};
+
+/// La UI del registro de dispositivos conocidos (`set_alias`, `forget_device`):
+/// renombrar y olvidar un teléfono USB. El consumidor vivo es la pantalla de ajustes
+/// —`vasak-settings`, verificado: su `commands/connect.rs` los llama y el escritorio
+/// no—, así que la allowlist es sólo ese binario. No tocan archivos ni exfiltran: sólo
+/// mutan el `connect.json` propio del servicio; estaban abiertos y acá se los cierra a
+/// su UI (mejor que abiertos, sin romper la pantalla que los usa).
+pub const REGISTRY_UI: CallerPolicy = CallerPolicy {
+    boundary: "el registro de dispositivos conocidos",
+    allowed: &["/usr/bin/vasak-settings"],
+};
+
+impl CallerPolicy {
+    /// Si la ruta de un ejecutable ya resuelto está autorizada por esta política.
+    ///
+    /// Función pura sobre la ruta: la parte verificable del cierre. La resolución del
+    /// pid a la ruta (anti-TOCTOU) es aparte y vive en [`resolve`].
+    pub fn is_allowed(&self, path: &Path) -> bool {
+        self.allowed
+            .iter()
+            .any(|allowed| path == Path::new(allowed))
     }
+
+    /// Decide si un llamante ya resuelto cruza esta frontera.
+    ///
+    /// Función **pura y sin efectos** sobre la ruta ya resuelta (o el fallo de
+    /// resolución): la decisión del guard aislada del glue, incluido el fail-closed.
+    /// Un fallo de resolución (`Err`) se niega igual que una ruta no autorizada
+    /// —nunca se da por autorizado lo que no se pudo verificar—. El logging queda en
+    /// [`authorize_caller`] para que esto se pueda probar sin él.
+    pub(crate) fn decide(&self, resolved: Result<PathBuf, String>) -> Result<(), FdoError> {
+        match resolved {
+            Ok(path) if self.is_allowed(&path) => Ok(()),
+            Ok(path) => Err(FdoError::AccessDenied(format!(
+                "{} no está autorizado a tocar {}",
+                path.display(),
+                self.boundary
+            ))),
+            Err(_) => Err(FdoError::AccessDenied(format!(
+                "no se pudo identificar a quien llama a {}",
+                self.boundary
+            ))),
+        }
+    }
+
+    pub(crate) fn boundary(&self) -> &'static str {
+        self.boundary
+    }
+
+    pub(crate) fn allowed(&self) -> &'static [&'static str] {
+        self.allowed
+    }
+}
+
+/// Deny-all: niega a **todo** llamante un método que todavía no tiene UI que lo
+/// consuma, hasta que aterrice y se le ponga una política por llamante.
+///
+/// Es un mecanismo distinto del cierre por llamante ([`authorize_caller`]): no hay a
+/// quién dejar pasar, así que se niega a todos. Un método oscuro con allowlist dejaría
+/// pasar al binario de UI si éste lo cableara prematuro; el deny-all niega a todos
+/// hasta que esté endurecido.
+///
+/// Devuelve `Result` —y no un `return` incondicional en cada método— a propósito: el
+/// `?` deja el cuerpo original del método **compilando y a la vista** (y a sus helpers
+/// `channel::`/`registry::` en uso), sin advertencias de código muerto, para que reabrir
+/// el método al aterrizar su UI sea cambiar esta línea por un [`authorize_caller`] y nada
+/// más. En tiempo de ejecución nunca pasa: el cuerpo no corre.
+pub fn deny(method: &str) -> Result<(), FdoError> {
+    Err(FdoError::Failed(format!(
+        "{method} no está disponible todavía"
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // La resolución pid -> ruta y el guard (`authorize_toggle_caller`) hablan con
-    // el bus de sesión, `pidfd_open` y `/proc`: no se pueden probar de forma
-    // determinista sin montar un bus y un proceso real. Es glue (mismo criterio
-    // que `instancia_unica.rs`, vive en `resolve`); lo que decide es
-    // `is_authorized_toggle_caller` y `decide`, y esas son las que se cubren acá.
+    // La resolución pid -> ruta y el guard (`authorize_caller`) hablan con el bus de
+    // sesión, `pidfd_open` y `/proc`: no se pueden probar de forma determinista sin
+    // montar un bus y un proceso real. Es glue (mismo criterio que `instancia_unica.rs`,
+    // vive en `resolve`); lo que decide es `is_allowed` y `decide`, y eso se cubre acá.
 
     #[test]
-    fn el_escritorio_puede_voltear_el_toggle() {
-        assert!(is_authorized_toggle_caller(Path::new(
-            "/usr/bin/vasak-desktop"
-        )));
+    fn el_escritorio_cruza_las_dos_fronteras() {
+        let desktop = Path::new("/usr/bin/vasak-desktop");
+        assert!(INPUT_TOGGLE.is_allowed(desktop));
+        assert!(CONNECT_UI.is_allowed(desktop));
     }
 
     #[test]
-    fn la_configuracion_puede_voltear_el_toggle() {
-        assert!(is_authorized_toggle_caller(Path::new(
-            "/usr/bin/vasak-settings"
-        )));
-    }
-
-    #[test]
-    fn un_binario_cualquiera_no_puede_voltear_el_toggle() {
+    fn un_binario_cualquiera_no_cruza() {
         for ruta in [
             "/usr/bin/bash",
             "/usr/bin/evil",
             "/usr/bin/vasak-connect",
             "",
         ] {
+            let p = Path::new(ruta);
             assert!(
-                !is_authorized_toggle_caller(Path::new(ruta)),
-                "{ruta:?} no debería estar autorizado"
+                !INPUT_TOGGLE.is_allowed(p),
+                "{ruta:?} no debería cruzar el toggle"
+            );
+            assert!(
+                !CONNECT_UI.is_allowed(p),
+                "{ruta:?} no debería cruzar la UI de Connect"
             );
         }
     }
@@ -118,15 +182,15 @@ mod tests {
     fn un_impostor_con_el_mismo_nombre_en_otra_ruta_no_pasa() {
         for ruta in [
             "/tmp/vasak-desktop",
-            "/tmp/vasak-settings",
             "/home/atacante/vasak-desktop",
             "/usr/local/bin/vasak-desktop",
             "./vasak-desktop",
-            "vasak-settings",
+            "vasak-desktop",
             "/usr/bin/../../tmp/vasak-desktop",
         ] {
+            let p = Path::new(ruta);
             assert!(
-                !is_authorized_toggle_caller(Path::new(ruta)),
+                !INPUT_TOGGLE.is_allowed(p) && !CONNECT_UI.is_allowed(p),
                 "{ruta:?} se coló por llamarse igual que un binario autorizado"
             );
         }
@@ -140,7 +204,7 @@ mod tests {
             "/usr/bin/vasak-desktop.bak",
         ] {
             assert!(
-                !is_authorized_toggle_caller(Path::new(ruta)),
+                !CONNECT_UI.is_allowed(Path::new(ruta)),
                 "{ruta:?} no debería estar autorizado"
             );
         }
@@ -153,42 +217,47 @@ mod tests {
         for ruta in [
             "/usr/bin/vasak-desktop (deleted)",
             "/usr/bin/vasak-desktop ",
-            " /usr/bin/vasak-settings",
+            " /usr/bin/vasak-desktop",
             "/usr/bin/vasak-desktop\0",
             "/usr/bin/Vasak-Desktop",
-            "/USR/BIN/vasak-settings",
+            "/USR/BIN/vasak-desktop",
         ] {
             assert!(
-                !is_authorized_toggle_caller(Path::new(ruta)),
+                !INPUT_TOGGLE.is_allowed(Path::new(ruta)),
                 "{ruta:?} no debería estar autorizado"
             );
         }
     }
 
-    // `decide` es la decisión pura del guard: acá se prueba, incluido el
-    // fail-closed, que es lo que importa para la seguridad.
+    // `decide` es la decisión pura del guard: acá se prueba, incluido el fail-closed,
+    // que es lo que importa para la seguridad.
 
     #[test]
-    fn decide_deja_pasar_a_un_llamante_autorizado() {
-        for ruta in ["/usr/bin/vasak-desktop", "/usr/bin/vasak-settings"] {
-            assert!(
-                decide(Ok(PathBuf::from(ruta))).is_ok(),
-                "{ruta:?} debería poder voltear el toggle"
-            );
-        }
+    fn decide_deja_pasar_al_escritorio() {
+        assert!(INPUT_TOGGLE
+            .decide(Ok(PathBuf::from("/usr/bin/vasak-desktop")))
+            .is_ok());
+        assert!(CONNECT_UI
+            .decide(Ok(PathBuf::from("/usr/bin/vasak-desktop")))
+            .is_ok());
     }
 
     #[test]
-    fn decide_niega_a_un_llamante_no_autorizado_con_su_ruta() {
-        for ruta in ["/usr/bin/bash", "/tmp/vasak-desktop"] {
-            match decide(Ok(PathBuf::from(ruta))) {
-                Err(FdoError::AccessDenied(mensaje)) => {
-                    assert!(
-                        mensaje.contains(ruta) && mensaje.contains("no puede cambiar"),
-                        "mensaje inesperado para {ruta:?}: {mensaje}"
-                    );
+    fn decide_niega_a_un_llamante_no_autorizado_con_su_ruta_y_la_frontera() {
+        for (policy, frontera) in [
+            (&INPUT_TOGGLE, "el acceso a la entrada (KVM) por par"),
+            (&CONNECT_UI, "el pareo y las apps de Connect"),
+        ] {
+            for ruta in ["/usr/bin/bash", "/tmp/vasak-desktop"] {
+                match policy.decide(Ok(PathBuf::from(ruta))) {
+                    Err(FdoError::AccessDenied(mensaje)) => {
+                        assert!(
+                            mensaje.contains(ruta) && mensaje.contains(frontera),
+                            "mensaje inesperado para {ruta:?}: {mensaje}"
+                        );
+                    }
+                    otro => panic!("{ruta:?} debía dar AccessDenied, dio {otro:?}"),
                 }
-                otro => panic!("{ruta:?} debía dar AccessDenied, dio {otro:?}"),
             }
         }
     }
@@ -196,7 +265,7 @@ mod tests {
     #[test]
     fn decide_falla_cerrado_si_no_se_pudo_resolver_al_llamante() {
         for motivo in ["lo que sea", "", "no se pudo fijar el proceso 1: ESRCH"] {
-            match decide(Err(motivo.to_string())) {
+            match CONNECT_UI.decide(Err(motivo.to_string())) {
                 Err(FdoError::AccessDenied(mensaje)) => {
                     assert!(
                         mensaje.contains("no se pudo identificar"),
@@ -207,6 +276,117 @@ mod tests {
                     "un fallo de resolución ({motivo:?}) debía dar AccessDenied, dio {otro:?}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn deny_niega_a_todos_nombrando_el_metodo_con_un_failed() {
+        match deny("SendFile") {
+            Err(FdoError::Failed(mensaje)) => assert!(
+                mensaje.contains("SendFile") && mensaje.contains("no está disponible"),
+                "mensaje inesperado: {mensaje}"
+            ),
+            otro => panic!("deny debía dar Err(Failed), dio {otro:?}"),
+        }
+    }
+
+    // Regresiones del endurecimiento: el recorte de la lista y la exactitud de las
+    // allowlists. Si alguien las ensancha, estas pruebas se ponen rojas.
+
+    #[test]
+    fn vasak_settings_ya_no_cruza_el_toggle_ni_la_ui() {
+        let settings = Path::new("/usr/bin/vasak-settings");
+        for (policy, nombre) in [(&INPUT_TOGGLE, "INPUT_TOGGLE"), (&CONNECT_UI, "CONNECT_UI")] {
+            assert!(
+                !policy.is_allowed(settings),
+                "vasak-settings no debería cruzar {nombre}"
+            );
+            assert!(
+                matches!(
+                    policy.decide(Ok(PathBuf::from("/usr/bin/vasak-settings"))),
+                    Err(FdoError::AccessDenied(_))
+                ),
+                "decide debía negar a vasak-settings en {nombre}"
+            );
+        }
+    }
+
+    #[test]
+    fn las_allowlists_son_exactamente_el_escritorio() {
+        for (policy, nombre) in [(&INPUT_TOGGLE, "INPUT_TOGGLE"), (&CONNECT_UI, "CONNECT_UI")] {
+            assert!(
+                policy.is_allowed(Path::new("/usr/bin/vasak-desktop")),
+                "el escritorio debía cruzar {nombre}"
+            );
+            for otro in [
+                "/usr/bin/vasak-settings",
+                "/usr/bin/bash",
+                "/usr/bin/vasak-connect",
+            ] {
+                assert!(
+                    !policy.is_allowed(Path::new(otro)),
+                    "{otro:?} no debía cruzar {nombre}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deny_niega_los_cinco_metodos_sin_consumidor_por_nombre() {
+        for metodo in [
+            "SendFile",
+            "SendClipboard",
+            "UnpairPeer",
+            "ForgetDevice",
+            "SetAlias",
+        ] {
+            match deny(metodo) {
+                Err(FdoError::Failed(mensaje)) => assert!(
+                    mensaje.contains(metodo) && mensaje.contains("no está disponible"),
+                    "mensaje inesperado para {metodo}: {mensaje}"
+                ),
+                otro => panic!("{metodo} debía dar Err(Failed), dio {otro:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn el_registro_se_cierra_a_ajustes() {
+        assert!(REGISTRY_UI.is_allowed(Path::new("/usr/bin/vasak-settings")));
+        for otro in [
+            "/usr/bin/vasak-desktop",
+            "/usr/bin/bash",
+            "/usr/bin/vasak-connect",
+        ] {
+            assert!(
+                !REGISTRY_UI.is_allowed(Path::new(otro)),
+                "{otro:?} no debía cruzar REGISTRY_UI"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_del_registro_deja_pasar_a_ajustes_y_niega_al_resto() {
+        assert!(REGISTRY_UI
+            .decide(Ok(PathBuf::from("/usr/bin/vasak-settings")))
+            .is_ok());
+
+        for ruta in ["/usr/bin/vasak-desktop", "/usr/bin/bash"] {
+            match REGISTRY_UI.decide(Ok(PathBuf::from(ruta))) {
+                Err(FdoError::AccessDenied(mensaje)) => assert!(
+                    mensaje.contains(ruta)
+                        && mensaje.contains("el registro de dispositivos conocidos"),
+                    "mensaje inesperado para {ruta:?}: {mensaje}"
+                ),
+                otro => panic!("{ruta:?} debía dar AccessDenied, dio {otro:?}"),
+            }
+        }
+
+        match REGISTRY_UI.decide(Err("no se pudo fijar el proceso".to_string())) {
+            Err(FdoError::AccessDenied(mensaje)) => {
+                assert!(mensaje.contains("no se pudo identificar"), "{mensaje}")
+            }
+            otro => panic!("un fallo de resolución debía dar AccessDenied, dio {otro:?}"),
         }
     }
 }

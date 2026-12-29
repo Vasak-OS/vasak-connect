@@ -1,10 +1,10 @@
-//! Resolución del llamante del toggle de entrada: glue de bus/`pidfd`/`/proc`.
+//! Resolución del llamante de un método del bus de sesión: glue de bus/`pidfd`/`/proc`.
 //!
 //! Habla con el bus de sesión, abre un `pidfd` y lee `/proc/<pid>/exe`: no se
 //! puede probar de forma determinista sin montar un bus y un proceso real (mismo
 //! criterio de glue que `instancia_unica.rs`; este archivo se excluye de la
 //! cobertura de Sonar). La **decisión** verificable vive en el módulo padre
-//! ([`super::decide`] / [`super::is_authorized_toggle_caller`]), con sus pruebas.
+//! ([`CallerPolicy::decide`] / [`CallerPolicy::is_allowed`]), con sus pruebas.
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use zbus::message::Header;
 use zbus::names::BusName;
 use zbus::Connection;
 
-use super::{decide, is_authorized_toggle_caller, AUTHORIZED_TOGGLE_CALLERS};
+use super::CallerPolicy;
 
 /// Resuelve la ruta del ejecutable detrás del llamante del mensaje actual.
 ///
@@ -71,28 +71,32 @@ async fn caller_executable(
         .map_err(|e| format!("no se pudo resolver el ejecutable del proceso {pid}: {e}"))
 }
 
-/// Cierra el toggle de entrada por par a los binarios autorizados.
+/// Cierra una frontera del bus de sesión a los binarios que la política autoriza.
 ///
-/// Sólo glue: resuelve la ruta del llamante, deja el rastro en el log y delega
-/// la decisión en [`super::decide`]. Falla **cerrado**: si no se pudo resolver
+/// Sólo glue: resuelve la ruta del llamante, deja el rastro en el log y delega la
+/// decisión en [`CallerPolicy::decide`]. Falla **cerrado**: si no se pudo resolver
 /// quién llama (sin remitente, sin pid, sin ejecutable), se rechaza igual que un
-/// llamante no autorizado —la decisión y su fail-closed viven en [`super::decide`]—.
-pub async fn authorize_toggle_caller(
+/// llamante no autorizado —la decisión y su fail-closed viven en la política—.
+pub async fn authorize_caller(
+    policy: &CallerPolicy,
     connection: &Connection,
     header: &Header<'_>,
 ) -> Result<(), FdoError> {
     let resolved = caller_executable(connection, header).await;
 
     match &resolved {
-        Ok(path) if is_authorized_toggle_caller(path) => {}
+        Ok(path) if policy.is_allowed(path) => {}
         Ok(path) => warn!(
-            "{} no puede cambiar el toggle de entrada por par; sólo {AUTHORIZED_TOGGLE_CALLERS:?}",
-            path.display()
+            "{} no está autorizado a tocar {}; sólo {:?}",
+            path.display(),
+            policy.boundary(),
+            policy.allowed()
         ),
-        Err(motivo) => {
-            warn!("no se pudo identificar a quien llama al toggle de entrada; se niega: {motivo}")
-        }
+        Err(motivo) => warn!(
+            "no se pudo identificar a quien llama a {}; se niega: {motivo}",
+            policy.boundary()
+        ),
     }
 
-    decide(resolved)
+    policy.decide(resolved)
 }
