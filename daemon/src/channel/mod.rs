@@ -6391,6 +6391,11 @@ mod tests {
         // por una. La única prueba que la vuelve a bajar (`watch_master_input_once`, que
         // toma `ENV_LOCK`) está serializada contra las que dependen de que esté sana.
         MASTER_WATCH_HEALTHY.store(true, Ordering::SeqCst);
+        // Higiene entre pruebas: `RECHECK_IN_FLIGHT` también es un global del proceso. Si una
+        // prueba aborta su `watcher` entre el `store(true)` y el `store(false)` de la
+        // reconciliación, el flag queda colgado y la admisión de las pruebas siguientes
+        // recibe `Done` en vez del `InjectorDied` esperado. Se baja acá, junto con la salud.
+        RECHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
         let state = state_with_identity(real_identity());
         let (injector, release) = crate::input_inject::InputInjector::for_test(1);
         {
