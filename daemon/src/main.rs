@@ -377,15 +377,24 @@ impl ConnectService {
 
     /// Confirma o rechaza un pedido de pareo entrante. Al confirmar se fija la
     /// huella del par y queda de confianza; al rechazar se cierra la sesión.
+    ///
+    /// `verification` es el SAS que las dos pantallas mostraron: confirmar sólo
+    /// avanza si reproduce el del intento pendiente, atando la decisión a ese
+    /// intento concreto y no a un `device_id` suelto. Fail-closed si no coincide
+    /// o si no hay un SAS pendiente.
     async fn confirm_pairing(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: Header<'_>,
         device_id: &str,
+        verification: &str,
         accept: bool,
     ) -> Result<bool, FdoError> {
         caller::authorize_caller(&caller::CONNECT_UI, connection, &header).await?;
-        Ok(channel::confirm_pairing(&self.state, connection, device_id, accept).await)
+        Ok(
+            channel::confirm_pairing(&self.state, connection, device_id, verification, accept)
+                .await,
+        )
     }
 
     /// Deshace el pareo de un par: borra su huella fijada y, si está conectado, le

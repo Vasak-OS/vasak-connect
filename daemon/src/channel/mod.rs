@@ -3714,10 +3714,30 @@ async fn handle_removed(fullname: &str, state: &Arc<Mutex<State>>, connection: &
 /// saliente nuestro); un `confirm_pairing` sobre un par sin nada pendiente no fija
 /// nada. La decisión (fijar, qué contestarle al par) sale de [`advance_pairing`].
 /// Devuelve si había un pareo pendiente que resolver.
+/// Decide si una confirmación local de pareo puede avanzar. Un `accept` sólo
+/// vale si `verification` reproduce el SAS del intento pendiente: ata la
+/// decisión al intento que de verdad se mostró en las dos pantallas, no a un
+/// `device_id` suelto que podría reciclarse entre intentos. Un rechazo siempre
+/// avanza —cerrar nunca es inseguro—. Fail-closed: en un estado sin SAS
+/// pendiente, un `accept` no avanza. La comparación es en tiempo constante para
+/// no filtrar el SAS por el reloj.
+fn pairing_confirm_allowed(state: &PairingState, verification: &str, accept: bool) -> bool {
+    use subtle::ConstantTimeEq;
+    if !accept {
+        return true;
+    }
+    let pending = match state {
+        PairingState::OutgoingPending { sas, .. } | PairingState::IncomingPending { sas } => sas,
+        _ => return false,
+    };
+    bool::from(pending.as_bytes().ct_eq(verification.as_bytes()))
+}
+
 pub async fn confirm_pairing(
     state: &Arc<Mutex<State>>,
     connection: &zbus::Connection,
     device_id: &str,
+    verification: &str,
     accept: bool,
 ) -> bool {
     // Hacer avanzar la máquina con la confirmación local, leyendo de paso nombre y
@@ -3731,6 +3751,11 @@ pub async fn confirm_pairing(
             return false;
         };
         if matches!(session.pair, PairingState::Idle) {
+            return false;
+        }
+        // Ata el `accept` al SAS mostrado: sin esta puerta, quien pueda llamar al
+        // método podría confirmar un pareo que nunca vio. Fail-closed.
+        if !pairing_confirm_allowed(&session.pair, verification, accept) {
             return false;
         }
         let name = session.name.clone();
