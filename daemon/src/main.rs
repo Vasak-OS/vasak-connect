@@ -372,6 +372,14 @@ impl ConnectService {
     // que un proceso de la misma sesión toque el toggle: no cubre a uno que pueda
     // inyectarse en la UI autorizada (LD_PRELOAD, ptrace según ptrace_scope). La
     // lectura (`peer_input_access`) no muta nada y queda abierta.
+    //
+    // El cierre por llamante del toggle no es, por sí solo, lo que sostiene la
+    // revocación: desaparear tampoco la resetea. `unpair_peer` corre sin cierre por
+    // llamante, pero [`registry::Registry::unpin_peer`] conserva el `input_access`
+    // del par (borra sólo la huella), así que re-parearlo lo deja `Revoked` y no
+    // `Unset`. Cierra el hueco de que la vía desaparear→re-parear —`unpair_peer` y
+    // el pareo, sin cierre por llamante— sirviera para reabrir el KVM que la persona
+    // apagó sin volver a pasar por `enable_input`.
 
     /// Revoca el acceso a la entrada (KVM) de un par: deja su estado por par en
     /// `Revoked` y, si está conectado, le suelta cualquier botón apretado. La
