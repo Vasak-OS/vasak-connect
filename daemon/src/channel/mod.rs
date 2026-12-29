@@ -2252,6 +2252,15 @@ fn resolve_input_authorization(
             cache: None,
             persist: None,
         },
+        // Defensivo: este camino inicial se alimenta de [`can_control_input`], que nunca
+        // devuelve `Unknown` (ante la ausencia de decisión abre diálogo). El outcome
+        // `Unknown` sólo lo produce el re-check en vivo, que se asienta por
+        // [`apply_master_input_revocation`], no por acá. Se trata como `Unavailable`: sin
+        // decisión, cache `None` (el próximo evento vuelve a preguntar) y nada que persistir.
+        InputPermission::Unknown => InputAuthorization {
+            cache: None,
+            persist: None,
+        },
         // `Denied` ya se resolvió arriba.
         InputPermission::Denied => InputAuthorization {
             cache: Some(false),
@@ -2483,6 +2492,20 @@ async fn apply_master_input_revocation(state: &Arc<Mutex<State>>) {
                     session.input_granted = None;
                 }
             }
+            // Decisión LIMPIADA (`unknown`, ni allow ni deny): la ausencia de decisión es
+            // autoritativa. Se suelta el grant activo (`Some(true)`→`None`, con corte de
+            // botones) y además se levanta una denegación **rancia** (`Some(false)`→`None`),
+            // para que el próximo evento caiga en `Undecided` y vuelva a preguntar. A
+            // diferencia de `Unavailable` (timeout/error transitorio, que PRESERVA la
+            // denegación por par), acá la decisión dejó de existir, así que no se conserva.
+            InputPermission::Unknown => match session.input_granted {
+                Some(true) => {
+                    session.input_granted = None;
+                    cut = true;
+                }
+                Some(false) => session.input_granted = None,
+                None => {}
+            },
         }
     }
     if cut {
@@ -6624,6 +6647,15 @@ mod tests {
                 resolve_input_authorization(Unavailable, true, current),
                 auth(None, None)
             );
+            // `Unknown` (defensivo en este camino) se comporta igual.
+            assert_eq!(
+                resolve_input_authorization(
+                    crate::permiso::InputPermission::Unknown,
+                    true,
+                    current
+                ),
+                auth(None, None)
+            );
         }
     }
 
@@ -8058,6 +8090,24 @@ mod tests {
             );
         }
         {
+            // Decisión limpiada (`unknown`): outcome propio, distinto de `Unavailable`.
+            let bus = bus_de_permisos(Some(true)).await;
+            bus.set_desconocido(true);
+            assert_eq!(
+                crate::permiso::recheck_input_master("prueba").await,
+                InputPermission::Unknown
+            );
+        }
+        {
+            let bus = bus_de_permisos(Some(true)).await;
+            bus.set_anomalo(true);
+            assert_eq!(
+                crate::permiso::recheck_input_master("prueba").await,
+                InputPermission::Unavailable,
+                "un estado fuera de contrato sigue siendo `Unavailable`, no `Unknown`"
+            );
+        }
+        {
             let _bus = bus_de_permisos(None).await;
             assert_eq!(
                 crate::permiso::recheck_input_master("prueba").await,
@@ -8107,7 +8157,7 @@ mod tests {
         assert_eq!(
             cache_de(&state, "a").await,
             None,
-            "`unknown` corta como no disponible (`None`), no como denegado (`Some(false)`)"
+            "`unknown` (decisión limpiada) corta a `None`, no como denegado (`Some(false)`)"
         );
         assert_eq!(cache_de(&state, "b").await, None);
         assert!(se_pidio_soltar(&release), "corta: se sueltan los botones");
@@ -8154,6 +8204,92 @@ mod tests {
         );
         assert_ne!(antes, crate::registry::PeerInputAccess::Revoked);
         assert_eq!(bus.checks.load(Ordering::SeqCst), 0);
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn una_denegacion_en_vivo_seguida_de_la_decision_limpiada_no_deja_la_sesion_pegada_en_denegado(
+    ) {
+        // Regresión: tras una denegación maestra en vivo (`Some(false)`), si la decisión se
+        // LIMPIA el re-check obtiene `unknown`. La sesión no puede quedar en `Some(false)`
+        // (el hot path descarta en silencio y nunca re-pregunta): debe volver a `None`.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(false)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        // 1. Denegación maestra en vivo: la sesión concedida pasa a denegada.
+        apply_master_input_revocation(&state).await;
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        assert!(matches!(input_gate(&state, "a").await, InputGate::Denied));
+
+        // 2. La decisión se limpia: el siguiente re-check lee `unknown`.
+        bus.set_desconocido(true);
+        apply_master_input_revocation(&state).await;
+
+        // 3. Ya no está pegada: sin decidir, el próximo evento vuelve a preguntar.
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "la denegación rancia se levanta al limpiarse la decisión"
+        );
+        assert_eq!(cache_de(&state, "b").await, None);
+        assert!(
+            matches!(input_gate(&state, "a").await, InputGate::Undecided),
+            "el gate debe volver a preguntar, no descartar en silencio"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn un_recheck_no_disponible_preserva_la_denegacion_por_par_rancia() {
+        // Fail-closed: un timeout/error de D-Bus es transitorio, NO una decisión limpiada.
+        // Una sesión ya denegada (`Some(false)`) debe seguir denegada; sólo `unknown`
+        // (ausencia autoritativa de decisión) la levanta.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(None).await;
+        let (state, release) = state_con_dos_pares(Some(false)).await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            Some(false),
+            "un fallo transitorio no levanta la denegación por par"
+        );
+        assert_eq!(cache_de(&state, "b").await, Some(false));
+        assert!(matches!(input_gate(&state, "a").await, InputGate::Denied));
+        assert!(
+            !se_pidio_soltar(&release),
+            "no había grant activo: no hay nada que cortar"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn un_estado_fuera_de_contrato_tambien_preserva_la_denegacion_rancia() {
+        // Sólo el literal `unknown` levanta la denegación; `garbage` concluye `Unavailable`.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_anomalo(true);
+        let (state, _release) = state_con_dos_pares(Some(false)).await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn la_decision_limpiada_en_una_sesion_sin_decidir_no_hace_nada() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_desconocido(true);
+        let (state, release) = state_con_dos_pares(None).await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(cache_de(&state, "a").await, None);
+        assert!(!se_pidio_soltar(&release));
         drop(bus);
     }
 

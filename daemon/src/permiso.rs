@@ -86,6 +86,16 @@ pub enum InputPermission {
     /// falla cerrado en esta sesión, pero **no** se persiste nada, para que el
     /// próximo evento vuelva a preguntar.
     Unavailable,
+    /// El servicio contestó que **no hay decisión guardada** (`"unknown"`): la
+    /// decisión por par se **limpió** (ni allow ni deny). A diferencia de
+    /// `Unavailable` (fallo transitorio, que preserva una denegación por par
+    /// rancia), acá la ausencia de decisión es la respuesta autoritativa: el
+    /// barrido en vivo suelta el grant activo **y** levanta una denegación rancia
+    /// a `None`, para que el próximo evento vuelva a preguntar. Sólo lo produce el
+    /// re-check en vivo ([`recheck_input_master`]); el check inicial
+    /// ([`can_control_input`]) nunca lo devuelve (abre diálogo ante la ausencia de
+    /// decisión).
+    Unknown,
 }
 
 /// Si el teléfono puede controlar la entrada del escritorio. Es el permiso de
@@ -197,6 +207,16 @@ enum RequeryDecision {
 /// maestro ([`recheck_input_master`]) es su único uso. Se llama por el string literal
 /// `"QueryPermission"`: `vasak-connect` no depende del crate del protocolo, igual que con
 /// `"CheckPermission"`.
+///
+/// # Dependencia de runtime
+///
+/// `QueryPermission` existe en `vasak-permissions` **≥ 0.27.20** (lo agregó
+/// `vasak-permissions#140`). Contra un servicio anterior, el método no existe y la llamada
+/// da `Err` → el re-check concluye `Unavailable` y suelta el grant en vivo. Es fail-closed
+/// («no disponible, nunca roto», decisión 2) y se auto-recupera en el próximo evento (que va
+/// por `CheckPermission` en [`can_control_input`]), pero significa que el escenario en vivo
+/// del kill-switch requiere `vasak-permissions ≥ 0.27.20` desplegado. El orden de despliegue
+/// (recetas + ola) lo maneja el empaquetado; acá sólo se documenta la dependencia.
 async fn requery_decision_timeout(
     recurso: &str,
     espera: Duration,
@@ -270,16 +290,20 @@ pub async fn recheck_input_master(_detail: &str) -> InputPermission {
                 // Negación EXPLÍCITA de la persona: persiste la revocación por par. Es el
                 // contrato de `InputPermission::Denied` («la decisión pega»).
                 Ok(RequeryDecision::Denied) => return InputPermission::Denied,
-                // DECISIÓN DE DISEÑO (`unknown` → `Unavailable`): `"unknown"` = NO hay decisión
-                // guardada = **ausencia** de decisión, no una negación explícita. Por eso
-                // mapea a `Unavailable`, no a `Denied`: corta esta sesión fail-closed (el hot
-                // path no inyecta en `None`), pero NO quema una revocación por par que la
-                // persona nunca hizo —si la decisión se limpió, el próximo camino inicial
-                // ([`can_control_input`]) vuelve a preguntar—. Sigue siendo fail-closed: sin un
-                // `Allowed` claro, se corta.
+                // DECISIÓN DE DISEÑO (`unknown` → `Unknown`): `"unknown"` = NO hay decisión
+                // guardada = la decisión por par se **limpió** (ni allow ni deny). No es una
+                // negación explícita, así que no mapea a `Denied` (que persiste la revocación
+                // por par). Mapea al outcome propio `Unknown`, que el barrido en vivo
+                // ([`apply_master_input_revocation`]) trata DISTINTO de `Unavailable`: suelta el
+                // grant activo y además levanta una denegación por par **rancia** (`Some(false)`)
+                // a `None`, para que el próximo evento caiga en `Undecided` y vuelva a preguntar
+                // ([`can_control_input`]). Sigue siendo fail-closed en esta sesión (el hot path no
+                // inyecta sin un `Allowed` claro), pero no deja la sesión pegada en `Denied` tras
+                // una denegación previa seguida de la limpieza de la decisión. El timeout/error
+                // de D-Bus, en cambio, concluye `Unavailable` abajo y PRESERVA la denegación.
                 // NOTA PARA SECURITY: si se prefiere fail-closed más duro (`unknown` →
                 // `Denied`, que persiste la revocación por par), se cambia sólo este brazo.
-                Ok(RequeryDecision::Unknown) => return InputPermission::Unavailable,
+                Ok(RequeryDecision::Unknown) => return InputPermission::Unknown,
                 // Error de D-Bus / timeout: reintenta dentro del loop; si se agotan, el loop
                 // concluye `Unavailable` abajo.
                 Err(_) => continue,
