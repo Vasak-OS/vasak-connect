@@ -1924,7 +1924,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vasak-connect-daemon"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "bytes",
  "dirs",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-connect-protocol"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "hex",
  "hkdf",
