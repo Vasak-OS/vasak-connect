@@ -349,4 +349,44 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn el_registro_se_cierra_a_ajustes() {
+        assert!(REGISTRY_UI.is_allowed(Path::new("/usr/bin/vasak-settings")));
+        for otro in [
+            "/usr/bin/vasak-desktop",
+            "/usr/bin/bash",
+            "/usr/bin/vasak-connect",
+        ] {
+            assert!(
+                !REGISTRY_UI.is_allowed(Path::new(otro)),
+                "{otro:?} no debía cruzar REGISTRY_UI"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_del_registro_deja_pasar_a_ajustes_y_niega_al_resto() {
+        assert!(REGISTRY_UI
+            .decide(Ok(PathBuf::from("/usr/bin/vasak-settings")))
+            .is_ok());
+
+        for ruta in ["/usr/bin/vasak-desktop", "/usr/bin/bash"] {
+            match REGISTRY_UI.decide(Ok(PathBuf::from(ruta))) {
+                Err(FdoError::AccessDenied(mensaje)) => assert!(
+                    mensaje.contains(ruta)
+                        && mensaje.contains("el registro de dispositivos conocidos"),
+                    "mensaje inesperado para {ruta:?}: {mensaje}"
+                ),
+                otro => panic!("{ruta:?} debía dar AccessDenied, dio {otro:?}"),
+            }
+        }
+
+        match REGISTRY_UI.decide(Err("no se pudo fijar el proceso".to_string())) {
+            Err(FdoError::AccessDenied(mensaje)) => {
+                assert!(mensaje.contains("no se pudo identificar"), "{mensaje}")
+            }
+            otro => panic!("un fallo de resolución debía dar AccessDenied, dio {otro:?}"),
+        }
+    }
 }
