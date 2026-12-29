@@ -274,9 +274,26 @@ impl Registry {
             .filter(|fingerprint| !fingerprint.is_empty())
     }
 
-    /// Olvida un par pareado. Devuelve si había algo que olvidar.
+    /// Olvida un par pareado **conservando su entrada**: borra sólo la huella, no
+    /// la entrada entera. Así `input_access` sobrevive al desapareo —en particular
+    /// un par `Revoked`— y re-parearlo con [`pin_peer`] (que conserva el
+    /// `input_access` de una entrada existente) lo deja otra vez `Revoked` en lugar
+    /// de `Unset`. Si en cambio se borrara la entrada, un ciclo
+    /// desaparear→re-parear reseteaba la revocación a `Unset` y el siguiente evento
+    /// la re-concedía sin pasar por el toggle `enable_input` —reabriendo por esta
+    /// vía el KVM que la persona había apagado—. Con la huella
+    /// vacía la entrada deja de contar como pareada ([`paired_peer`] y
+    /// [`paired_peers`] filtran por huella no vacía), que es lo que «olvidar»
+    /// significa de cara al resto. Devuelve si había un par pareado (con huella) que
+    /// olvidar.
     pub fn unpin_peer(&mut self, device_id: &str) -> bool {
-        self.peers.remove(device_id).is_some()
+        match self.peers.get_mut(device_id) {
+            Some(peer) if !peer.fingerprint.is_empty() => {
+                peer.fingerprint.clear();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Repone una entrada de par **tal cual estaba**, para deshacer un cambio que
@@ -305,10 +322,19 @@ impl Registry {
     }
 
     /// El estado de acceso a la entrada (KVM) por par. `Unset` (apagado) para un
-    /// par sin entrada o sin el campo —que es el default de la migración—.
+    /// par sin entrada, sin el campo —el default de la migración— o **sin pareo**:
+    /// filtra por huella no vacía igual que [`set_peer_input_access`], así que una
+    /// entrada que quedó sólo para conservar su estado a través de un re-pareo (huella
+    /// vacía, ver [`unpin_peer`]) se lee como `Unset`. Esto mantiene el contrato de
+    /// sólo-lectura del getter de D-Bus —«sin pareo → unset»— sin perder el estado:
+    /// el valor guardado vuelve a leerse en cuanto el par se re-parea (huella de
+    /// nuevo no vacía). El gate de entrada no se apoya en esto para bloquear a un par
+    /// desapareado: lo hace por su `session.paired`, que `unpin_peer` deja en `false`
+    /// bajo el mismo candado.
     pub fn peer_input_access(&self, device_id: &str) -> PeerInputAccess {
         self.peers
             .get(device_id)
+            .filter(|peer| !peer.fingerprint.is_empty())
             .map(|peer| peer.input_access)
             .unwrap_or_default()
     }
@@ -587,5 +613,47 @@ mod tests {
         assert_eq!(peer.input_access, PeerInputAccess::Revoked);
         assert_eq!(peer.first_seen, "t1");
         assert_eq!(peer.fingerprint, "AA:BB");
+    }
+
+    #[test]
+    fn la_revocacion_por_par_sobrevive_a_desparear_y_reparear() {
+        let mut registry = Registry::default();
+        registry.pin_peer("par-1", "laptop", "AA:BB", "t1");
+        assert!(registry.set_peer_input_access("par-1", PeerInputAccess::Revoked));
+
+        // Desparear y volver a parear no debe resetear la revocación a `Unset`:
+        // si lo hiciera, el próximo evento `Input` volvería a conceder sin pasar
+        // por `enable_input`.
+        assert!(registry.unpin_peer("par-1"));
+        assert!(registry.paired_peer("par-1").is_none());
+        registry.pin_peer("par-1", "laptop", "CC:DD", "t2");
+
+        assert_eq!(
+            registry.peer_input_access("par-1"),
+            PeerInputAccess::Revoked
+        );
+    }
+
+    #[test]
+    fn un_par_desapareado_se_lee_sin_pareo_y_el_estado_guardado_reaparece_al_reparear() {
+        let mut registry = Registry::default();
+        registry.pin_peer("par-1", "laptop", "AA:BB", "t1");
+        assert!(registry.set_peer_input_access("par-1", PeerInputAccess::Granted));
+        assert_eq!(
+            registry.peer_input_access("par-1"),
+            PeerInputAccess::Granted
+        );
+
+        // Contrato del getter: sin pareo -> `Unset`, aunque la entrada (con su
+        // `input_access`) siga guardada.
+        assert!(registry.unpin_peer("par-1"));
+        assert_eq!(registry.peer_input_access("par-1"), PeerInputAccess::Unset);
+
+        // Al re-parear (huella otra vez no vacía) el estado guardado vuelve a leerse.
+        registry.pin_peer("par-1", "laptop", "CC:DD", "t2");
+        assert_eq!(
+            registry.peer_input_access("par-1"),
+            PeerInputAccess::Granted
+        );
     }
 }
