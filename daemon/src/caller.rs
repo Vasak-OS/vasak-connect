@@ -30,6 +30,14 @@ use zbus::Connection;
 /// —igual que el registro del agente en `vasak-permissions`—: emparejar por
 /// nombre de archivo dejaría que una copia en la carpeta de la persona se
 /// colara.
+///
+/// INVARIANTE DE EMPAQUETADO: estas dos rutas se instalan como **archivos
+/// regulares** exactamente ahí. La resolución canoniza la ruta
+/// ([`caller_executable`]), así que si una receta futura volviera una de ellas un
+/// symlink (a `/usr/lib/...` o a un wrapper), `canonicalize` resolvería al destino,
+/// no coincidiría y se negaría a la UI **real** —una regresión de disponibilidad
+/// fail-closed, no un hueco de seguridad—. Si eso cambia, se ajusta esta lista o se
+/// compara por prefijo (como `SYSTEM_PREFIXES` en `vasak-permissions`).
 const AUTHORIZED_TOGGLE_CALLERS: [&str; 2] = ["/usr/bin/vasak-desktop", "/usr/bin/vasak-settings"];
 
 /// Si la ruta de un ejecutable puede voltear el toggle de entrada por par.
@@ -195,6 +203,25 @@ mod tests {
             "/usr/bin/vasak-desktop-evil",
             "/usr/bin/vasak-desktop/otro",
             "/usr/bin/vasak-desktop.bak",
+        ] {
+            assert!(
+                !is_authorized_toggle_caller(Path::new(ruta)),
+                "{ruta:?} no debería estar autorizado"
+            );
+        }
+    }
+
+    #[test]
+    fn una_ruta_con_bytes_de_mas_o_otra_capitalizacion_no_pasa() {
+        // `readlink` de un ejecutable reemplazado (p. ej. por una actualización)
+        // devuelve la ruta con " (deleted)": no es el binario instalado.
+        for ruta in [
+            "/usr/bin/vasak-desktop (deleted)",
+            "/usr/bin/vasak-desktop ",
+            " /usr/bin/vasak-settings",
+            "/usr/bin/vasak-desktop\0",
+            "/usr/bin/Vasak-Desktop",
+            "/USR/BIN/vasak-settings",
         ] {
             assert!(
                 !is_authorized_toggle_caller(Path::new(ruta)),
