@@ -2252,6 +2252,15 @@ fn resolve_input_authorization(
             cache: None,
             persist: None,
         },
+        // Defensivo: este camino inicial se alimenta de [`can_control_input`], que nunca
+        // devuelve `Unknown` (ante la ausencia de decisión abre diálogo). El outcome
+        // `Unknown` sólo lo produce el re-check en vivo, que se asienta por
+        // [`apply_master_input_revocation`], no por acá. Se trata como `Unavailable`: sin
+        // decisión, cache `None` (el próximo evento vuelve a preguntar) y nada que persistir.
+        InputPermission::Unknown => InputAuthorization {
+            cache: None,
+            persist: None,
+        },
         // `Denied` ya se resolvió arriba.
         InputPermission::Denied => InputAuthorization {
             cache: Some(false),
@@ -2483,6 +2492,20 @@ async fn apply_master_input_revocation(state: &Arc<Mutex<State>>) {
                     session.input_granted = None;
                 }
             }
+            // Decisión LIMPIADA (`unknown`, ni allow ni deny): la ausencia de decisión es
+            // autoritativa. Se suelta el grant activo (`Some(true)`→`None`, con corte de
+            // botones) y además se levanta una denegación **rancia** (`Some(false)`→`None`),
+            // para que el próximo evento caiga en `Undecided` y vuelva a preguntar. A
+            // diferencia de `Unavailable` (timeout/error transitorio, que PRESERVA la
+            // denegación por par), acá la decisión dejó de existir, así que no se conserva.
+            InputPermission::Unknown => match session.input_granted {
+                Some(true) => {
+                    session.input_granted = None;
+                    cut = true;
+                }
+                Some(false) => session.input_granted = None,
+                None => {}
+            },
         }
     }
     if cut {
@@ -6624,6 +6647,15 @@ mod tests {
                 resolve_input_authorization(Unavailable, true, current),
                 auth(None, None)
             );
+            // `Unknown` (defensivo en este camino) se comporta igual.
+            assert_eq!(
+                resolve_input_authorization(
+                    crate::permiso::InputPermission::Unknown,
+                    true,
+                    current
+                ),
+                auth(None, None)
+            );
         }
     }
 
@@ -7593,6 +7625,17 @@ mod tests {
         pausa: Arc<tokio::sync::watch::Sender<bool>>,
         /// Cuántas veces entró `CheckPermission` (conteo de consultas en vuelo o hechas).
         consultas: Arc<std::sync::atomic::AtomicUsize>,
+        /// Cuántas veces entró `CheckPermission` (la consulta que PUEDE preguntar y auditar).
+        /// Aparte de `consultas`, que cuenta ambas.
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+        /// Cuántas veces entró `QueryPermission` (la re-lectura silenciosa).
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+        /// Mientras valga `true`, `QueryPermission` contesta `"unknown"` (sin decisión
+        /// guardada) en vez de mapear `respuesta`.
+        desconocido: Arc<std::sync::atomic::AtomicBool>,
+        /// Mientras valga `true`, `QueryPermission` contesta un string fuera del contrato
+        /// (`"garbage"`).
+        anomalo: Arc<std::sync::atomic::AtomicBool>,
         /// Segundo dueño del nombre, tras un reemplazo directo
         /// ([`BusDePermisos::reemplazar_dueno`]); se mantiene vivo hasta soltarse el bus.
         reemplazo: Option<zbus::Connection>,
@@ -7605,16 +7648,45 @@ mod tests {
         respuesta: Arc<std::sync::atomic::AtomicBool>,
         pausa: Arc<tokio::sync::watch::Sender<bool>>,
         consultas: Arc<std::sync::atomic::AtomicUsize>,
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+        desconocido: Arc<std::sync::atomic::AtomicBool>,
+        /// Mientras valga `true`, `QueryPermission` contesta un string fuera del contrato
+        /// (`"garbage"`).
+        anomalo: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[zbus::interface(name = "ar.net.vasak.os.Permissions")]
     impl PermisosFalso {
         async fn check_permission(&self, _resource: &str, _detail: &str) -> bool {
             self.consultas.fetch_add(1, Ordering::SeqCst);
+            self.checks.fetch_add(1, Ordering::SeqCst);
             // Si está en pausa, no contesta hasta que se la levante (sin dormir a ciegas).
             let mut pausa = self.pausa.subscribe();
             let _ = pausa.wait_for(|pausada| !*pausada).await;
             self.respuesta.load(Ordering::SeqCst)
+        }
+
+        /// La re-lectura silenciosa del re-check en vivo ([`crate::permiso::recheck_input_master`]):
+        /// re-lee la decisión guardada sin preguntar ni auditar. El mock la mapea desde el mismo
+        /// `respuesta`/`pausa`/`consultas` que `check_permission` para conservar el conteo y las
+        /// ventanas de las pruebas del kill-switch: `true` → `"allowed"`, `false` → `"denied"`.
+        async fn query_permission(&self, _resource: &str) -> String {
+            self.consultas.fetch_add(1, Ordering::SeqCst);
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            let mut pausa = self.pausa.subscribe();
+            let _ = pausa.wait_for(|pausada| !*pausada).await;
+            if self.anomalo.load(Ordering::SeqCst) {
+                return "garbage".to_string();
+            }
+            if self.desconocido.load(Ordering::SeqCst) {
+                return "unknown".to_string();
+            }
+            if self.respuesta.load(Ordering::SeqCst) {
+                "allowed".to_string()
+            } else {
+                "denied".to_string()
+            }
         }
 
         #[zbus(signal)]
@@ -7654,6 +7726,10 @@ mod tests {
                 respuesta: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pausa: Arc::new(tokio::sync::watch::channel(false).0),
                 consultas: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                checks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                desconocido: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                anomalo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 reemplazo: None,
                 direccion: String::new(),
                 _dir: dir,
@@ -7687,6 +7763,10 @@ mod tests {
         let respuesta = Arc::new(std::sync::atomic::AtomicBool::new(respuesta));
         let pausa = Arc::new(tokio::sync::watch::channel(false).0);
         let consultas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let desconocido = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let anomalo = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let servicio = zbus::connection::Builder::address(direccion.as_str())
             .unwrap()
             .name("ar.net.vasak.os.Permissions")
@@ -7700,6 +7780,10 @@ mod tests {
                     respuesta: respuesta.clone(),
                     pausa: pausa.clone(),
                     consultas: consultas.clone(),
+                    checks: checks.clone(),
+                    queries: queries.clone(),
+                    desconocido: desconocido.clone(),
+                    anomalo: anomalo.clone(),
                 },
             )
             .unwrap()
@@ -7713,6 +7797,10 @@ mod tests {
             respuesta,
             pausa,
             consultas,
+            checks,
+            queries,
+            desconocido,
+            anomalo,
             reemplazo: None,
             direccion,
             _dir: dir,
@@ -8002,12 +8090,207 @@ mod tests {
             );
         }
         {
+            // Decisión limpiada (`unknown`): outcome propio, distinto de `Unavailable`.
+            let bus = bus_de_permisos(Some(true)).await;
+            bus.set_desconocido(true);
+            assert_eq!(
+                crate::permiso::recheck_input_master("prueba").await,
+                InputPermission::Unknown
+            );
+        }
+        {
+            let bus = bus_de_permisos(Some(true)).await;
+            bus.set_anomalo(true);
+            assert_eq!(
+                crate::permiso::recheck_input_master("prueba").await,
+                InputPermission::Unavailable,
+                "un estado fuera de contrato sigue siendo `Unavailable`, no `Unknown`"
+            );
+        }
+        {
             let _bus = bus_de_permisos(None).await;
             assert_eq!(
                 crate::permiso::recheck_input_master("prueba").await,
                 InputPermission::Unavailable
             );
         }
+    }
+
+    #[tokio::test]
+    async fn el_recheck_en_vivo_lee_en_silencio_y_nunca_pregunta_ni_audita() {
+        // El silencio: el re-check disparado por `PermissionChanged` usa `QueryPermission`
+        // (re-lee la decisión guardada) y NO `CheckPermission` (que puede abrir un diálogo y
+        // deja rastro de auditoría). Se afirma sobre contadores separados del mock.
+        let _env = ENV_LOCK.lock().await;
+        for concede in [true, false] {
+            let bus = bus_de_permisos(Some(concede)).await;
+            let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+            apply_master_input_revocation(&state).await;
+
+            assert_eq!(
+                bus.checks.load(Ordering::SeqCst),
+                0,
+                "el re-check NO puede llamar a CheckPermission: preguntaría y auditaría (concede={concede})"
+            );
+            assert!(
+                bus.queries.load(Ordering::SeqCst) >= 1,
+                "el re-check debía re-leer con QueryPermission (concede={concede})"
+            );
+            drop(bus);
+        }
+    }
+
+    #[tokio::test]
+    async fn el_recheck_con_decision_desconocida_corta_sin_revocar_al_par() {
+        // `unknown` = el servicio no tiene decisión guardada: no es un «no» del usuario.
+        // Corta fail-closed (cache `None`, el hot path no inyecta) pero NO lo trata como
+        // denegado: no deja el cache en `Some(false)` ni toca el registro por par.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_desconocido(true);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        let antes = state.lock().await.registry.peer_input_access("a");
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "`unknown` (decisión limpiada) corta a `None`, no como denegado (`Some(false)`)"
+        );
+        assert_eq!(cache_de(&state, "b").await, None);
+        assert!(se_pidio_soltar(&release), "corta: se sueltan los botones");
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            antes,
+            "no se persiste una revocación por par"
+        );
+        assert_ne!(antes, crate::registry::PeerInputAccess::Revoked);
+        assert_eq!(bus.checks.load(Ordering::SeqCst), 0);
+        // Contraste: `denied` sí es un «no» explícito y deja `Some(false)`.
+        bus.set_desconocido(false);
+        bus.set_respuesta(false);
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+        apply_master_input_revocation(&state).await;
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn el_recheck_con_un_estado_inesperado_corta_sin_revocar_al_par() {
+        // Un string que no es `allowed`/`denied`/`unknown` es una respuesta fuera del contrato:
+        // el re-check la trata como error (reintenta y concluye `Unavailable`), nunca como
+        // `Allowed`, y no persiste una revocación por par que la persona no hizo.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_anomalo(true);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        let antes = state.lock().await.registry.peer_input_access("a");
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "un estado inesperado corta como no disponible (`None`), no concede ni deniega"
+        );
+        assert_eq!(cache_de(&state, "b").await, None);
+        assert!(se_pidio_soltar(&release), "corta: se sueltan los botones");
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            antes,
+            "no se persiste una revocación por par"
+        );
+        assert_ne!(antes, crate::registry::PeerInputAccess::Revoked);
+        assert_eq!(bus.checks.load(Ordering::SeqCst), 0);
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn una_denegacion_en_vivo_seguida_de_la_decision_limpiada_no_deja_la_sesion_pegada_en_denegado(
+    ) {
+        // Regresión: tras una denegación maestra en vivo (`Some(false)`), si la decisión se
+        // LIMPIA el re-check obtiene `unknown`. La sesión no puede quedar en `Some(false)`
+        // (el hot path descarta en silencio y nunca re-pregunta): debe volver a `None`.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(false)).await;
+        let (state, _release) = state_con_dos_pares(Some(true)).await;
+
+        // 1. Denegación maestra en vivo: la sesión concedida pasa a denegada.
+        apply_master_input_revocation(&state).await;
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        assert!(matches!(input_gate(&state, "a").await, InputGate::Denied));
+
+        // 2. La decisión se limpia: el siguiente re-check lee `unknown`.
+        bus.set_desconocido(true);
+        apply_master_input_revocation(&state).await;
+
+        // 3. Ya no está pegada: sin decidir, el próximo evento vuelve a preguntar.
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "la denegación rancia se levanta al limpiarse la decisión"
+        );
+        assert_eq!(cache_de(&state, "b").await, None);
+        assert!(
+            matches!(input_gate(&state, "a").await, InputGate::Undecided),
+            "el gate debe volver a preguntar, no descartar en silencio"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn un_recheck_no_disponible_preserva_la_denegacion_por_par_rancia() {
+        // Fail-closed: un timeout/error de D-Bus es transitorio, NO una decisión limpiada.
+        // Una sesión ya denegada (`Some(false)`) debe seguir denegada; sólo `unknown`
+        // (ausencia autoritativa de decisión) la levanta.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(None).await;
+        let (state, release) = state_con_dos_pares(Some(false)).await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            Some(false),
+            "un fallo transitorio no levanta la denegación por par"
+        );
+        assert_eq!(cache_de(&state, "b").await, Some(false));
+        assert!(matches!(input_gate(&state, "a").await, InputGate::Denied));
+        assert!(
+            !se_pidio_soltar(&release),
+            "no había grant activo: no hay nada que cortar"
+        );
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn un_estado_fuera_de_contrato_tambien_preserva_la_denegacion_rancia() {
+        // Sólo el literal `unknown` levanta la denegación; `garbage` concluye `Unavailable`.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_anomalo(true);
+        let (state, _release) = state_con_dos_pares(Some(false)).await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(cache_de(&state, "a").await, Some(false));
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn la_decision_limpiada_en_una_sesion_sin_decidir_no_hace_nada() {
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_desconocido(true);
+        let (state, release) = state_con_dos_pares(None).await;
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(cache_de(&state, "a").await, None);
+        assert!(!se_pidio_soltar(&release));
+        drop(bus);
     }
 
     #[tokio::test]
@@ -8607,6 +8890,16 @@ mod tests {
             self.respuesta.store(concede, Ordering::SeqCst);
         }
 
+        /// Hace que `QueryPermission` conteste `"unknown"` (sin decisión guardada).
+        fn set_desconocido(&self, desconocido: bool) {
+            self.desconocido.store(desconocido, Ordering::SeqCst);
+        }
+
+        /// Hace que `QueryPermission` conteste un string fuera del contrato (`"garbage"`).
+        fn set_anomalo(&self, anomalo: bool) {
+            self.anomalo.store(anomalo, Ordering::SeqCst);
+        }
+
         /// El servicio se cae con el bus VIVO: suelta el nombre `ar.net.vasak.os.Permissions`
         /// (el dueño pasa a `None`), como un `systemctl restart` de `vasak-permissions`.
         /// El stream de señales del suscriptor NO se cierra (sigue conectado al bus).
@@ -8652,6 +8945,10 @@ mod tests {
                         respuesta: self.respuesta.clone(),
                         pausa: self.pausa.clone(),
                         consultas: self.consultas.clone(),
+                        checks: self.checks.clone(),
+                        queries: self.queries.clone(),
+                        desconocido: self.desconocido.clone(),
+                        anomalo: self.anomalo.clone(),
                     },
                 )
                 .unwrap()

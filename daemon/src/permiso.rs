@@ -86,6 +86,16 @@ pub enum InputPermission {
     /// falla cerrado en esta sesión, pero **no** se persiste nada, para que el
     /// próximo evento vuelva a preguntar.
     Unavailable,
+    /// El servicio contestó que **no hay decisión guardada** (`"unknown"`): la
+    /// decisión por par se **limpió** (ni allow ni deny). A diferencia de
+    /// `Unavailable` (fallo transitorio, que preserva una denegación por par
+    /// rancia), acá la ausencia de decisión es la respuesta autoritativa: el
+    /// barrido en vivo suelta el grant activo **y** levanta una denegación rancia
+    /// a `None`, para que el próximo evento vuelva a preguntar. Sólo lo produce el
+    /// re-check en vivo ([`recheck_input_master`]); el check inicial
+    /// ([`can_control_input`]) nunca lo devuelve (abre diálogo ante la ausencia de
+    /// decisión).
+    Unknown,
 }
 
 /// Si el teléfono puede controlar la entrada del escritorio. Es el permiso de
@@ -130,9 +140,11 @@ async fn query_permission(recurso: &str, detalle: &str) -> Result<bool, String> 
     query_permission_timeout(recurso, detalle, ESPERA).await
 }
 
-/// Igual que [`query_permission`], pero con el `espera` explícito. El re-check en vivo
-/// del maestro ([`recheck_input_master`]) usa un timeout **corto** en vez de [`ESPERA`]:
-/// no hay diálogo del otro lado, es una reconsulta de un permiso ya decidido.
+/// Igual que [`query_permission`], pero con el `espera` explícito. Llama a
+/// `CheckPermission`, que **pregunta** (abre diálogo si la decisión es `Unknown`) y
+/// **audita** cada llamada. El re-check en vivo del maestro NO la usa: para una reconsulta
+/// silenciosa está [`requery_decision_timeout`] (`QueryPermission`, sin diálogo ni
+/// auditoría).
 pub(crate) async fn query_permission_timeout(
     recurso: &str,
     detalle: &str,
@@ -170,6 +182,77 @@ pub(crate) async fn query_permission_timeout(
         .map_err(|e| format!("respuesta inesperada del servicio de permisos: {e}"))
 }
 
+/// Las tres respuestas de `QueryPermission`, que **re-lee** la decisión guardada sin
+/// preguntar ni auditar: `Allowed` (`"allowed"`) concedida, `Denied` (`"denied"`) negada
+/// explícitamente, `Unknown` (`"unknown"`) sin decisión guardada —ausencia de decisión, no
+/// una negación—.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequeryDecision {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
+/// Re-lee **en silencio** la decisión guardada de un `recurso` con el método D-Bus
+/// `QueryPermission`: a diferencia de `CheckPermission` ([`query_permission_timeout`]), NO
+/// pregunta (nunca abre diálogo) y NO audita la llamada. Devuelve la decisión de tres
+/// valores ([`RequeryDecision`]) que el servicio tiene guardada, o `Err` si no se pudo
+/// consultar (servicio ausente, timeout, bus de sistema caído, o respuesta inesperada).
+///
+/// Mismo servicio/objeto/interfaz y mismo patrón `call_method` + timeout que
+/// [`query_permission_timeout`], con dos diferencias: el método contesta un **String**
+/// (`"allowed"|"denied"|"unknown"`) en vez de un bool, y sólo lleva el `resource_id` —sin
+/// `detalle`, porque no hay diálogo que describir—. `connect` y llamada quedan AMBOS
+/// acotados por `espera`, igual que en [`query_permission_timeout`]. El re-check en vivo del
+/// maestro ([`recheck_input_master`]) es su único uso. Se llama por el string literal
+/// `"QueryPermission"`: `vasak-connect` no depende del crate del protocolo, igual que con
+/// `"CheckPermission"`.
+///
+/// # Dependencia de runtime
+///
+/// `QueryPermission` existe en `vasak-permissions` **≥ 0.27.20** (lo agregó
+/// `vasak-permissions#140`). Contra un servicio anterior, el método no existe y la llamada
+/// da `Err` → el re-check concluye `Unavailable` y suelta el grant en vivo. Es fail-closed
+/// («no disponible, nunca roto», decisión 2) y se auto-recupera en el próximo evento (que va
+/// por `CheckPermission` en [`can_control_input`]), pero significa que el escenario en vivo
+/// del kill-switch requiere `vasak-permissions ≥ 0.27.20` desplegado. El orden de despliegue
+/// (recetas + ola) lo maneja el empaquetado; acá sólo se documenta la dependencia.
+async fn requery_decision_timeout(
+    recurso: &str,
+    espera: Duration,
+) -> Result<RequeryDecision, String> {
+    let argumentos = (recurso,);
+    let respuesta = tokio::time::timeout(espera, async {
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|e| format!("no se pudo hablar con el servicio de permisos: {e}"))?;
+        connection
+            .call_method(
+                Some("ar.net.vasak.os.Permissions"),
+                "/ar/net/vasak/os/Permissions",
+                Some("ar.net.vasak.os.Permissions"),
+                "QueryPermission",
+                &argumentos,
+            )
+            .await
+            .map_err(|e| format!("no se pudo re-leer el permiso de {recurso}: {e}"))
+    })
+    .await
+    .map_err(|_| format!("el permiso de {recurso} no se re-leyó a tiempo"))??;
+
+    let decision: String = respuesta
+        .body()
+        .deserialize()
+        .map_err(|e| format!("respuesta inesperada del servicio de permisos: {e}"))?;
+
+    match decision.as_str() {
+        "allowed" => Ok(RequeryDecision::Allowed),
+        "denied" => Ok(RequeryDecision::Denied),
+        "unknown" => Ok(RequeryDecision::Unknown),
+        otro => Err(format!("estado de permiso inesperado de {recurso}: {otro}")),
+    }
+}
+
 /// Timeout del re-check en vivo del maestro ([`recheck_input_master`]). Corto a
 /// propósito: a diferencia de [`ESPERA`] (120s, para que una persona lea un diálogo),
 /// acá no hay diálogo —es una reconsulta de un permiso ya decidido, que contesta al
@@ -183,12 +266,18 @@ const RECHECK_ESPERA: Duration = Duration::from_millis(500);
 const RECHECK_INTENTOS: u32 = 3;
 
 /// Re-consulta el permiso maestro de entrada ([`INPUT`]) para el **corte en vivo**, con
-/// timeout corto y reintento. A diferencia de [`can_control_input`] —la consulta inicial,
-/// que puede abrir un diálogo y espera [`ESPERA`]—, acá se reconsulta un permiso ya
-/// decidido: corta al primer `Allowed`/`Denied` claro y, si los intentos se agotan en
-/// fallo, concluye `Unavailable`. Lo usa el canal al recibir `PermissionChanged`.
-pub async fn recheck_input_master(detail: &str) -> InputPermission {
-    // Cota externa sobre TODO el loop de reintentos. Desde que `query_permission_timeout` abre
+/// timeout corto y reintento. Re-lee **en silencio** con `QueryPermission`
+/// ([`requery_decision_timeout`]): NO abre diálogo y NO audita, a diferencia de
+/// [`can_control_input`] —la consulta inicial, que con `CheckPermission` puede preguntar y
+/// espera [`ESPERA`]—. Es lo correcto acá: el re-check lo dispara `PermissionChanged` y
+/// puede venir seguido; con `CheckPermission` cada reconsulta abriría un diálogo y dejaría
+/// rastro de auditoría. Corta al primer `Allowed`/`Denied` claro y, si los intentos se
+/// agotan en fallo, concluye `Unavailable`. Lo usa el canal al recibir `PermissionChanged`.
+///
+/// `_detail` queda por compatibilidad con el sitio de llamada; `QueryPermission` no lleva
+/// detalle (no hay diálogo que describir), así que se ignora.
+pub async fn recheck_input_master(_detail: &str) -> InputPermission {
+    // Cota externa sobre TODO el loop de reintentos. Desde que `requery_decision_timeout` abre
     // la conexión al bus DENTRO de su `timeout` per-intento, cada intento ya acota su propio
     // connect; esta cota externa queda como defensa redundante sobre el loop completo. Al
     // expirar se concluye `Unavailable`, que el camino de corte trata como no disponible y
@@ -196,9 +285,27 @@ pub async fn recheck_input_master(detail: &str) -> InputPermission {
     let espera_total = RECHECK_ESPERA * RECHECK_INTENTOS;
     let recheck = async {
         for _ in 0..RECHECK_INTENTOS {
-            match query_permission_timeout(INPUT, detail, RECHECK_ESPERA).await {
-                Ok(true) => return InputPermission::Allowed,
-                Ok(false) => return InputPermission::Denied,
+            match requery_decision_timeout(INPUT, RECHECK_ESPERA).await {
+                Ok(RequeryDecision::Allowed) => return InputPermission::Allowed,
+                // Negación EXPLÍCITA de la persona: persiste la revocación por par. Es el
+                // contrato de `InputPermission::Denied` («la decisión pega»).
+                Ok(RequeryDecision::Denied) => return InputPermission::Denied,
+                // DECISIÓN DE DISEÑO (`unknown` → `Unknown`): `"unknown"` = NO hay decisión
+                // guardada = la decisión por par se **limpió** (ni allow ni deny). No es una
+                // negación explícita, así que no mapea a `Denied` (que persiste la revocación
+                // por par). Mapea al outcome propio `Unknown`, que el barrido en vivo
+                // ([`apply_master_input_revocation`]) trata DISTINTO de `Unavailable`: suelta el
+                // grant activo y además levanta una denegación por par **rancia** (`Some(false)`)
+                // a `None`, para que el próximo evento caiga en `Undecided` y vuelva a preguntar
+                // ([`can_control_input`]). Sigue siendo fail-closed en esta sesión (el hot path no
+                // inyecta sin un `Allowed` claro), pero no deja la sesión pegada en `Denied` tras
+                // una denegación previa seguida de la limpieza de la decisión. El timeout/error
+                // de D-Bus, en cambio, concluye `Unavailable` abajo y PRESERVA la denegación.
+                // NOTA PARA SECURITY: si se prefiere fail-closed más duro (`unknown` →
+                // `Denied`, que persiste la revocación por par), se cambia sólo este brazo.
+                Ok(RequeryDecision::Unknown) => return InputPermission::Unknown,
+                // Error de D-Bus / timeout: reintenta dentro del loop; si se agotan, el loop
+                // concluye `Unavailable` abajo.
                 Err(_) => continue,
             }
         }
