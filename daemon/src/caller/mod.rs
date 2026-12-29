@@ -12,15 +12,18 @@
 //! ejecutable (anti-TOCTOU) y después `/proc/<pid>/exe`— es el de
 //! `vasak-permissions` (`daemon/src/identity.rs`, `caller_of`). Acá alcanza con
 //! la ruta: no se guarda ninguna decisión, sólo se deja pasar o no.
+//!
+//! La **decisión** verificable ([`is_authorized_toggle_caller`], [`decide`]) vive
+//! acá, con sus pruebas. La **resolución** del pid a la ruta (glue de bus/`pidfd`/
+//! `/proc`, intesteable sin un proceso real) vive en [`resolve`] y se excluye de
+//! la cobertura, con el mismo criterio que `instancia_unica.rs`.
 
-use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use tracing::warn;
-use zbus::fdo::{DBusProxy, Error as FdoError};
-use zbus::message::Header;
-use zbus::names::BusName;
-use zbus::Connection;
+use zbus::fdo::Error as FdoError;
+
+mod resolve;
+pub use resolve::authorize_toggle_caller;
 
 /// Los únicos binarios que pueden voltear el toggle de entrada por par.
 ///
@@ -32,65 +35,23 @@ use zbus::Connection;
 /// colara.
 ///
 /// INVARIANTE DE EMPAQUETADO: estas dos rutas se instalan como **archivos
-/// regulares** exactamente ahí. La resolución canoniza la ruta
-/// ([`caller_executable`]), así que si una receta futura volviera una de ellas un
-/// symlink (a `/usr/lib/...` o a un wrapper), `canonicalize` resolvería al destino,
-/// no coincidiría y se negaría a la UI **real** —una regresión de disponibilidad
-/// fail-closed, no un hueco de seguridad—. Si eso cambia, se ajusta esta lista o se
-/// compara por prefijo (como `SYSTEM_PREFIXES` en `vasak-permissions`).
+/// regulares** exactamente ahí. La resolución del glue canoniza la ruta, así que
+/// si una receta futura volviera una de ellas un symlink (a `/usr/lib/...` o a un
+/// wrapper), `canonicalize` resolvería al destino, no coincidiría y se negaría a
+/// la UI **real** —una regresión de disponibilidad fail-closed, no un hueco de
+/// seguridad—. Si eso cambia, se ajusta esta lista o se compara por prefijo (como
+/// `SYSTEM_PREFIXES` en `vasak-permissions`).
 const AUTHORIZED_TOGGLE_CALLERS: [&str; 2] = ["/usr/bin/vasak-desktop", "/usr/bin/vasak-settings"];
 
 /// Si la ruta de un ejecutable puede voltear el toggle de entrada por par.
 ///
 /// Función pura sobre la ruta ya resuelta: la parte verificable del cierre. La
-/// resolución del pid a la ruta (anti-TOCTOU) es aparte y vive en
-/// [`authorize_toggle_caller`], que no se puede probar sin un proceso real.
+/// resolución del pid a la ruta (anti-TOCTOU) es aparte y vive en [`resolve`],
+/// que no se puede probar sin un proceso real.
 pub fn is_authorized_toggle_caller(path: &Path) -> bool {
     AUTHORIZED_TOGGLE_CALLERS
         .iter()
         .any(|allowed| path == Path::new(allowed))
-}
-
-/// Resuelve la ruta del ejecutable detrás del llamante del mensaje actual.
-///
-/// pid por el bus → `pidfd` para fijar el proceso (el kernel no reusa ese pid
-/// mientras se tiene el descriptor, así que leer `/proc/<pid>/exe` después no es
-/// una carrera) → el enlace del ejecutable, con los symlinks resueltos para no
-/// comparar contra un alias de la ruta instalada.
-async fn caller_executable(
-    connection: &Connection,
-    header: &Header<'_>,
-) -> Result<PathBuf, String> {
-    let sender = header
-        .sender()
-        .ok_or_else(|| "el mensaje no tiene remitente".to_string())?;
-
-    let proxy = DBusProxy::new(connection)
-        .await
-        .map_err(|e| format!("no se pudo consultar al bus: {e}"))?;
-
-    let pid = proxy
-        .get_connection_unix_process_id(BusName::from(sender.clone()))
-        .await
-        .map_err(|e| format!("no se pudo obtener el PID de {sender}: {e}"))?;
-
-    // Fijar el proceso antes de leer su ejecutable: entre que el bus nos da el
-    // pid y que leemos `/proc/<pid>/exe`, ese proceso podría salir y su número
-    // pasar a otro.
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    if raw < 0 {
-        return Err(format!(
-            "no se pudo fijar el proceso {pid}: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: un descriptor recién devuelto por un `pidfd_open` exitoso.
-    let _pidfd = unsafe { OwnedFd::from_raw_fd(raw as std::os::fd::RawFd) };
-
-    let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .map_err(|e| format!("no se pudo resolver el ejecutable del proceso {pid}: {e}"))?;
-
-    Ok(std::fs::canonicalize(&executable).unwrap_or(executable))
 }
 
 /// Decide si un llamante ya resuelto puede voltear el toggle de entrada por par.
@@ -114,41 +75,15 @@ pub(crate) fn decide(resolved: Result<PathBuf, String>) -> Result<(), FdoError> 
     }
 }
 
-/// Cierra el toggle de entrada por par a los binarios autorizados.
-///
-/// Sólo glue: resuelve la ruta del llamante, deja el rastro en el log y delega
-/// la decisión en [`decide`]. Falla **cerrado**: si no se pudo resolver quién
-/// llama (sin remitente, sin pid, sin ejecutable), se rechaza igual que un
-/// llamante no autorizado —la decisión y su fail-closed viven en [`decide`]—.
-pub async fn authorize_toggle_caller(
-    connection: &Connection,
-    header: &Header<'_>,
-) -> Result<(), FdoError> {
-    let resolved = caller_executable(connection, header).await;
-
-    match &resolved {
-        Ok(path) if is_authorized_toggle_caller(path) => {}
-        Ok(path) => warn!(
-            "{} no puede cambiar el toggle de entrada por par; sólo {AUTHORIZED_TOGGLE_CALLERS:?}",
-            path.display()
-        ),
-        Err(motivo) => {
-            warn!("no se pudo identificar a quien llama al toggle de entrada; se niega: {motivo}")
-        }
-    }
-
-    decide(resolved)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // La resolución pid -> ruta (`caller_executable`) y el guard
-    // (`authorize_toggle_caller`) hablan con el bus de sesión, `pidfd_open` y
-    // `/proc`: no se pueden probar de forma determinista sin montar un bus y un
-    // proceso real. Es glue (mismo criterio que `instancia_unica.rs`); lo que
-    // decide es `is_authorized_toggle_caller`, y esa es la que se cubre acá.
+    // La resolución pid -> ruta y el guard (`authorize_toggle_caller`) hablan con
+    // el bus de sesión, `pidfd_open` y `/proc`: no se pueden probar de forma
+    // determinista sin montar un bus y un proceso real. Es glue (mismo criterio
+    // que `instancia_unica.rs`, vive en `resolve`); lo que decide es
+    // `is_authorized_toggle_caller` y `decide`, y esas son las que se cubren acá.
 
     #[test]
     fn el_escritorio_puede_voltear_el_toggle() {
