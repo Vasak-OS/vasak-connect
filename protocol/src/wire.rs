@@ -15,6 +15,8 @@
 //! a partir de ahí todo va por un TLS mutuo. La seguridad la da el *pinning* del
 //! certificado; lo de este archivo es sólo la forma de los mensajes.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 /// Versión del protocolo de red. Se anuncia en el descubrimiento y se manda en
@@ -42,7 +44,15 @@ use serde::{Deserialize, Serialize};
 /// además del pareo. El códec se negocia en el ofrecimiento ([`ScreencastCodec`]);
 /// una punta en la versión 4 no conoce estos mensajes y los rechazaría al
 /// deserializar, por eso se negocia la versión en el `Hello` antes de mandarlos.
-pub const PROTOCOL_VERSION: u16 = 5;
+///
+/// La versión 6 suma el control de entrada ([`Message::Input`]): el teléfono mueve
+/// el puntero, hace clic, hace scroll y (a futuro) teclea en el escritorio. Es tan
+/// sensible como la energía —inyecta eventos en cualquier ventana—, así que
+/// comparte su puerta: además del pareo pasa por un permiso por capacidad
+/// revocable del lado del daemon. Una punta en una versión anterior no conoce el
+/// mensaje y lo rechazaría al deserializar; por eso se negocia la versión en el
+/// `Hello` antes de mandarlo, en vez de que falle a mitad de la conversación.
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// El tipo de servicio DNS-SD que el daemon publica y la app busca.
 ///
@@ -96,6 +106,65 @@ impl DeviceKind {
     }
 }
 
+/// Una función del canal que una punta declara soportar en su [`PeerInfo`].
+///
+/// Las capacidades **negocian funciones por acuerdo de las dos puntas**, no por
+/// número de versión: una función está disponible sólo si las dos la anuncian. Así
+/// una punta que no la conoce —típicamente una más vieja— conserva el resto del
+/// canal en vez de perderlo entero; la función que no comparten queda *no
+/// disponible* (ver la decisión 2). Es el mecanismo que deja relajar el piso de
+/// versión del `Hello` ([`crate::pure::verify_hello`]) sin ofrecerle a un par algo
+/// que no entiende: la versión abre el canal, la capacidad decide qué se ofrece.
+///
+/// Hoy hay una sola: [`Capability::Input`], el control de entrada del KVM. El
+/// conjunto es **extensible y compatible hacia adelante** —una capacidad que esta
+/// versión no conozca se ignora al deserializar (ver [`PeerInfo::capabilities`]) en
+/// vez de hacer fallar el `Hello`—, igual que un [`DeviceKind`] desconocido no
+/// descarta el anuncio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Control de entrada: el par puede inyectar puntero, botones, scroll (y a
+    /// futuro teclado) en el escritorio ([`Message::Input`]). La capacidad decide
+    /// sólo la **disponibilidad** del KVM; inyectar de verdad sigue pasando por el
+    /// pareo y el permiso por capacidad `input` del daemon.
+    Input,
+}
+
+impl Capability {
+    /// La etiqueta con la que viaja por el cable, en `snake_case`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::Input => "input",
+        }
+    }
+
+    /// La capacidad que nombra una etiqueta, o `None` si esta versión no la
+    /// conoce. Una etiqueta desconocida no es un error: se ignora, para que una
+    /// punta más nueva pueda anunciar capacidades futuras sin romper el `Hello`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "input" => Some(Capability::Input),
+            _ => None,
+        }
+    }
+}
+
+/// Lee el arreglo de capacidades descartando las que esta versión no conoce, en vez
+/// de hacer fallar la deserialización del `Hello` entero. Es lo que hace el campo
+/// compatible hacia adelante: una punta más nueva puede anunciar capacidades
+/// futuras y esta versión se queda con las que entiende (ver [`Capability::parse`]).
+fn deserialize_capabilities<'de, D>(deserializer: D) -> Result<BTreeSet<Capability>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .iter()
+        .filter_map(|name| Capability::parse(name))
+        .collect())
+}
+
 /// Lo que cada punta dice de sí misma al abrir la conexión.
 ///
 /// La `fingerprint` es la del certificado TLS con el que está hablando. Se
@@ -113,6 +182,15 @@ pub struct PeerInfo {
     /// Huella SHA-256 del certificado, en hexadecimal con dos puntos, como la
     /// imprime OpenSSL.
     pub fingerprint: String,
+    /// Las funciones que esta punta declara soportar, para negociar por acuerdo en
+    /// vez de por versión (ver [`Capability`]). **Aditivo**: un `Hello` viejo sin el
+    /// campo deserializa con el conjunto vacío (`#[serde(default)]`), y una capacidad
+    /// que esta versión no conozca se descarta al leer en vez de hacer fallar todo el
+    /// `Hello`. No viaja en el TXT de mDNS (se negocia en el `Hello`, no en el
+    /// descubrimiento), así que un par resuelto por mDNS lo trae vacío hasta que
+    /// abre la sesión.
+    #[serde(default, deserialize_with = "deserialize_capabilities")]
+    pub capabilities: BTreeSet<Capability>,
 }
 
 /// Una acción de control de reproducción que el teléfono manda al escritorio.
@@ -146,6 +224,67 @@ pub enum PowerAction {
     Suspend,
     /// Bloquear la sesión en curso.
     Lock,
+}
+
+/// Un botón del puntero, en el modelo abstracto del canal.
+///
+/// Se nombran los botones, no sus códigos de `linux/input-event-codes.h`: el
+/// teléfono manda una intención («clic principal») y el receptor la traduce al
+/// código que su sistema usa (`BTN_LEFT` y compañía en el inyector wlr de
+/// Wayland, otra cosa en Windows o macOS el día que existan). Así el contrato no
+/// deja que un par mande un código arbitrario, y no queda atado a los números de
+/// Linux. Un botón que esta versión no conoce **falla al deserializar**, igual
+/// que el resto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    /// Clic principal (el izquierdo en una configuración diestra).
+    Left,
+    /// Clic secundario / contextual.
+    Right,
+    /// Clic de la rueda.
+    Middle,
+}
+
+/// Un evento de entrada que el teléfono inyecta en el escritorio.
+///
+/// El modelo es **semántico**, no de transporte: se manda la intención (mover el
+/// puntero esto, apretar tal botón, teclear tal cosa), no un paquete de evdev ni
+/// un evento de Wayland. Cada receptor futuro trae su propio inyector —los
+/// protocolos wlr de entrada virtual en Wayland, `SendInput` en Windows,
+/// `CGEvent` en macOS— sin que el contrato de red se ate a ninguno.
+///
+/// El movimiento y el scroll son **relativos** (un touchpad manda desplazamientos,
+/// no coordenadas absolutas): el inyector los acumula sobre la posición actual del
+/// puntero. `event` es la etiqueta interna que distingue la variante, en
+/// `snake_case`; un evento que esta versión no conoce **falla al deserializar**,
+/// igual que un [`Message`] de otra versión, y por eso primero se negocia
+/// [`PROTOCOL_VERSION`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum InputEvent {
+    /// Movimiento relativo del puntero, en píxeles: `dx` a la derecha, `dy` hacia
+    /// abajo (los dos pueden ser negativos).
+    PointerMotion { dx: i32, dy: i32 },
+    /// Un botón del puntero cambia de estado: `pressed` es `true` al apretar y
+    /// `false` al soltar. Un clic es un apretar seguido de un soltar.
+    PointerButton {
+        button: PointerButton,
+        pressed: bool,
+    },
+    /// Scroll relativo por eje: `dx` horizontal, `dy` vertical (positivo hacia
+    /// abajo). La magnitud es en pasos de rueda; el inyector la lleva a las
+    /// unidades del compositor.
+    PointerScroll { dx: i32, dy: i32 },
+    /// Una tecla cambia de estado, por su **código evdev** (`pressed` apretar /
+    /// soltar). Es la vía de bajo nivel para teclas sin texto (modificadores,
+    /// flechas, función). La inyección de teclado es un segundo corte: el contrato
+    /// la transporta desde ya para no volver a subir [`PROTOCOL_VERSION`], pero el
+    /// inyector del daemon todavía no la aplica (requiere subir un keymap xkb).
+    Key { keycode: u32, pressed: bool },
+    /// Texto Unicode a «tipear» tal cual (la vía de alto nivel para escribir). Como
+    /// [`InputEvent::Key`], viaja desde ya y se inyecta en el segundo corte.
+    Text { text: String },
 }
 
 /// Estado de la batería del teléfono, empujado al escritorio.
@@ -291,6 +430,13 @@ pub enum Message {
     PowerControl {
         action: PowerAction,
     },
+    /// El teléfono inyecta un evento de entrada (mover el puntero, un botón,
+    /// scroll, una tecla o texto). Como la energía, es sensible —escribe en
+    /// cualquier ventana—, así que además del pareo el daemon exige un permiso por
+    /// capacidad revocable; la decisión pura está en
+    /// [`crate::pure::decide_incoming_input`]. Los campos de [`InputEvent`] se
+    /// aplanan junto al `type`, igual que [`Message::Hello`].
+    Input(InputEvent),
     FileOffer(FileOffer),
     /// Cómo terminó una transferencia, para la punta que ofreció.
     FileResult {
@@ -352,6 +498,7 @@ mod tests {
             kind: DeviceKind::Phone,
             protocol_version: PROTOCOL_VERSION,
             fingerprint: "AA:BB:CC".into(),
+            capabilities: BTreeSet::from([Capability::Input]),
         }
     }
 
@@ -403,6 +550,29 @@ mod tests {
             Message::MediaControl {
                 action: MediaAction::Previous,
             },
+            Message::PowerControl {
+                action: PowerAction::Suspend,
+            },
+            Message::PowerControl {
+                action: PowerAction::Lock,
+            },
+            Message::Input(InputEvent::PointerMotion { dx: -3, dy: 12 }),
+            Message::Input(InputEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed: true,
+            }),
+            Message::Input(InputEvent::PointerButton {
+                button: PointerButton::Right,
+                pressed: false,
+            }),
+            Message::Input(InputEvent::PointerScroll { dx: 0, dy: -1 }),
+            Message::Input(InputEvent::Key {
+                keycode: 103,
+                pressed: true,
+            }),
+            Message::Input(InputEvent::Text {
+                text: "hola ñ 🙂".into(),
+            }),
         ]
     }
 
@@ -557,8 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn la_version_del_protocolo_es_la_5() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+    fn la_version_del_protocolo_es_la_6() {
+        assert_eq!(PROTOCOL_VERSION, 6);
     }
 
     #[test]
@@ -675,5 +845,144 @@ mod tests {
     fn una_accion_de_energia_desconocida_no_se_decodifica() {
         assert!(decode(br#"{"type":"power_control","action":"explode"}"#).is_err());
         assert!(decode(br#"{"type":"power_control"}"#).is_err());
+    }
+
+    #[test]
+    fn la_entrada_aplana_el_evento_junto_al_type() {
+        // El newtype `Input(InputEvent)` aplana los campos del evento al lado del
+        // `type`, igual que `Hello`: la etiqueta de la variante interna es `event`.
+        assert_eq!(
+            json(&Message::Input(InputEvent::PointerMotion {
+                dx: -3,
+                dy: 12
+            })),
+            serde_json::json!({"type":"input","event":"pointer_motion","dx":-3,"dy":12})
+        );
+        assert_eq!(
+            json(&Message::Input(InputEvent::PointerScroll { dx: 0, dy: -1 })),
+            serde_json::json!({"type":"input","event":"pointer_scroll","dx":0,"dy":-1})
+        );
+    }
+
+    #[test]
+    fn el_boton_del_puntero_viaja_con_su_nombre_en_snake_case() {
+        for (button, name) in [
+            (PointerButton::Left, "left"),
+            (PointerButton::Right, "right"),
+            (PointerButton::Middle, "middle"),
+        ] {
+            assert_eq!(
+                json(&Message::Input(InputEvent::PointerButton {
+                    button,
+                    pressed: true
+                })),
+                serde_json::json!({"type":"input","event":"pointer_button","button":name,"pressed":true})
+            );
+        }
+    }
+
+    #[test]
+    fn la_tecla_y_el_texto_viajan_con_su_etiqueta() {
+        assert_eq!(
+            json(&Message::Input(InputEvent::Key {
+                keycode: 103,
+                pressed: false
+            })),
+            serde_json::json!({"type":"input","event":"key","keycode":103,"pressed":false})
+        );
+        assert_eq!(
+            json(&Message::Input(InputEvent::Text {
+                text: "ñandú 🙂".into()
+            })),
+            serde_json::json!({"type":"input","event":"text","text":"ñandú 🙂"})
+        );
+    }
+
+    #[test]
+    fn un_evento_de_entrada_desconocido_o_incompleto_no_se_decodifica() {
+        // `event` desconocido.
+        assert!(decode(br#"{"type":"input","event":"teleport"}"#).is_err());
+        // sin `event`.
+        assert!(decode(br#"{"type":"input"}"#).is_err());
+        // falta un campo obligatorio de la variante.
+        assert!(decode(br#"{"type":"input","event":"pointer_motion","dx":1}"#).is_err());
+        // botón desconocido.
+        assert!(decode(
+            br#"{"type":"input","event":"pointer_button","button":"extra","pressed":true}"#
+        )
+        .is_err());
+    }
+
+    /// Lo que manda el teléfono, escrito a mano como JSON: si el contrato del cable
+    /// cambia (otro nombre de etiqueta o de campo), el teléfono ya instalado deja de
+    /// entenderse con el escritorio, así que esto se fija contra literales y no sólo
+    /// contra la ida y vuelta de los tipos.
+    #[test]
+    fn el_json_que_manda_el_telefono_se_decodifica_a_cada_variante_de_entrada() {
+        let casos: [(&[u8], InputEvent); 5] = [
+            (
+                br#"{"type":"input","event":"pointer_motion","dx":-4,"dy":9}"#,
+                InputEvent::PointerMotion { dx: -4, dy: 9 },
+            ),
+            (
+                br#"{"type":"input","event":"pointer_button","button":"middle","pressed":false}"#,
+                InputEvent::PointerButton {
+                    button: PointerButton::Middle,
+                    pressed: false,
+                },
+            ),
+            (
+                br#"{"type":"input","event":"pointer_scroll","dx":2,"dy":-5}"#,
+                InputEvent::PointerScroll { dx: 2, dy: -5 },
+            ),
+            (
+                br#"{"type":"input","event":"key","keycode":30,"pressed":true}"#,
+                InputEvent::Key {
+                    keycode: 30,
+                    pressed: true,
+                },
+            ),
+            (
+                br#"{"type":"input","event":"text","text":"hola"}"#,
+                InputEvent::Text {
+                    text: "hola".into(),
+                },
+            ),
+        ];
+        for (bytes, esperado) in casos {
+            assert_eq!(decode(bytes).unwrap(), Message::Input(esperado));
+        }
+    }
+
+    #[test]
+    fn un_evento_de_entrada_con_campos_mal_tipados_o_faltantes_no_se_decodifica() {
+        for bytes in [
+            // `dx` como texto en vez de número.
+            &br#"{"type":"input","event":"pointer_motion","dx":"1","dy":2}"#[..],
+            // `dy` desbordando i32.
+            br#"{"type":"input","event":"pointer_motion","dx":1,"dy":99999999999}"#,
+            // `event` nulo.
+            br#"{"type":"input","event":null}"#,
+            // `event` con otra capitalización: las etiquetas son exactas.
+            br#"{"type":"input","event":"PointerMotion","dx":1,"dy":2}"#,
+            // `pressed` ausente.
+            br#"{"type":"input","event":"pointer_button","button":"left"}"#,
+            // `button` ausente.
+            br#"{"type":"input","event":"pointer_button","pressed":true}"#,
+            // `dy` ausente en el scroll.
+            br#"{"type":"input","event":"pointer_scroll","dx":1}"#,
+            // tecla sin código.
+            br#"{"type":"input","event":"key","pressed":true}"#,
+            // keycode negativo (es u32).
+            br#"{"type":"input","event":"key","keycode":-1,"pressed":true}"#,
+            // texto sin `text`.
+            br#"{"type":"input","event":"text"}"#,
+        ] {
+            assert!(
+                decode(bytes).is_err(),
+                "debía fallar cerrado: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
     }
 }

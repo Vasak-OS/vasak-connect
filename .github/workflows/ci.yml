@@ -34,6 +34,17 @@ jobs:
       #
       #   libudev-dev      `libudev-sys`
       #   build-essential  el compilador de C de los `-sys`
+      #
+      # El KVM usa `wayland-client` con el backend Rust puro (sin `client_system`),
+      # así que el binario NO enlaza `libwayland-client` —verificado con `readelf
+      # -d ... | grep NEEDED`— y no hace falta `libwayland-dev` para construir.
+      #
+      # `dbus` (trae `dbus-daemon`): no lo pide el grafo de enlace, lo piden las
+      # PRUEBAS del gate de entrada, que levantan un bus de sistema de mentira
+      # —un `dbus-daemon` con su config propia— para hacer de `ar.net.vasak.os
+      # .Permissions` sin tocar el bus real. Sin esto esas pruebas no tienen a
+      # quién conectarse en el runner y el paso de Rust cae.
       paquetes_rust: >-
         libudev-dev
         build-essential
+        dbus
