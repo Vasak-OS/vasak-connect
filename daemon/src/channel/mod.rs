@@ -7601,6 +7601,9 @@ mod tests {
         /// Mientras valga `true`, `QueryPermission` contesta `"unknown"` (sin decisión
         /// guardada) en vez de mapear `respuesta`.
         desconocido: Arc<std::sync::atomic::AtomicBool>,
+        /// Mientras valga `true`, `QueryPermission` contesta un string fuera del contrato
+        /// (`"garbage"`).
+        anomalo: Arc<std::sync::atomic::AtomicBool>,
         /// Segundo dueño del nombre, tras un reemplazo directo
         /// ([`BusDePermisos::reemplazar_dueno`]); se mantiene vivo hasta soltarse el bus.
         reemplazo: Option<zbus::Connection>,
@@ -7616,6 +7619,9 @@ mod tests {
         checks: Arc<std::sync::atomic::AtomicUsize>,
         queries: Arc<std::sync::atomic::AtomicUsize>,
         desconocido: Arc<std::sync::atomic::AtomicBool>,
+        /// Mientras valga `true`, `QueryPermission` contesta un string fuera del contrato
+        /// (`"garbage"`).
+        anomalo: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[zbus::interface(name = "ar.net.vasak.os.Permissions")]
@@ -7638,6 +7644,9 @@ mod tests {
             self.queries.fetch_add(1, Ordering::SeqCst);
             let mut pausa = self.pausa.subscribe();
             let _ = pausa.wait_for(|pausada| !*pausada).await;
+            if self.anomalo.load(Ordering::SeqCst) {
+                return "garbage".to_string();
+            }
             if self.desconocido.load(Ordering::SeqCst) {
                 return "unknown".to_string();
             }
@@ -7688,6 +7697,7 @@ mod tests {
                 checks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 desconocido: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                anomalo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 reemplazo: None,
                 direccion: String::new(),
                 _dir: dir,
@@ -7724,6 +7734,7 @@ mod tests {
         let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let desconocido = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let anomalo = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let servicio = zbus::connection::Builder::address(direccion.as_str())
             .unwrap()
             .name("ar.net.vasak.os.Permissions")
@@ -7740,6 +7751,7 @@ mod tests {
                     checks: checks.clone(),
                     queries: queries.clone(),
                     desconocido: desconocido.clone(),
+                    anomalo: anomalo.clone(),
                 },
             )
             .unwrap()
@@ -7756,6 +7768,7 @@ mod tests {
             checks,
             queries,
             desconocido,
+            anomalo,
             reemplazo: None,
             direccion,
             _dir: dir,
@@ -8111,6 +8124,36 @@ mod tests {
         let (state, _release) = state_con_dos_pares(Some(true)).await;
         apply_master_input_revocation(&state).await;
         assert_eq!(cache_de(&state, "a").await, Some(false));
+        drop(bus);
+    }
+
+    #[tokio::test]
+    async fn el_recheck_con_un_estado_inesperado_corta_sin_revocar_al_par() {
+        // Un string que no es `allowed`/`denied`/`unknown` es una respuesta fuera del contrato:
+        // el re-check la trata como error (reintenta y concluye `Unavailable`), nunca como
+        // `Allowed`, y no persiste una revocación por par que la persona no hizo.
+        let _env = ENV_LOCK.lock().await;
+        let bus = bus_de_permisos(Some(true)).await;
+        bus.set_anomalo(true);
+        let (state, release) = state_con_dos_pares(Some(true)).await;
+        let antes = state.lock().await.registry.peer_input_access("a");
+
+        apply_master_input_revocation(&state).await;
+
+        assert_eq!(
+            cache_de(&state, "a").await,
+            None,
+            "un estado inesperado corta como no disponible (`None`), no concede ni deniega"
+        );
+        assert_eq!(cache_de(&state, "b").await, None);
+        assert!(se_pidio_soltar(&release), "corta: se sueltan los botones");
+        assert_eq!(
+            state.lock().await.registry.peer_input_access("a"),
+            antes,
+            "no se persiste una revocación por par"
+        );
+        assert_ne!(antes, crate::registry::PeerInputAccess::Revoked);
+        assert_eq!(bus.checks.load(Ordering::SeqCst), 0);
         drop(bus);
     }
 
@@ -8716,6 +8759,11 @@ mod tests {
             self.desconocido.store(desconocido, Ordering::SeqCst);
         }
 
+        /// Hace que `QueryPermission` conteste un string fuera del contrato (`"garbage"`).
+        fn set_anomalo(&self, anomalo: bool) {
+            self.anomalo.store(anomalo, Ordering::SeqCst);
+        }
+
         /// El servicio se cae con el bus VIVO: suelta el nombre `ar.net.vasak.os.Permissions`
         /// (el dueño pasa a `None`), como un `systemctl restart` de `vasak-permissions`.
         /// El stream de señales del suscriptor NO se cierra (sigue conectado al bus).
@@ -8764,6 +8812,7 @@ mod tests {
                         checks: self.checks.clone(),
                         queries: self.queries.clone(),
                         desconocido: self.desconocido.clone(),
+                        anomalo: self.anomalo.clone(),
                     },
                 )
                 .unwrap()
