@@ -1140,3 +1140,61 @@ mod tests {
         assert_eq!(stamp.as_bytes()[10], b'T');
     }
 }
+
+/// Los métodos sin UI que los consuma niegan antes de tocar el estado ni el bus:
+/// que ninguno se reabra sin una política es lo que fijan estas pruebas.
+#[cfg(test)]
+mod deny_all_tests {
+    use super::*;
+
+    fn servicio_vacio() -> ConnectService {
+        ConnectService {
+            state: Arc::new(Mutex::new(State {
+                devices: HashMap::new(),
+                apps: HashMap::new(),
+                cameras: HashMap::new(),
+                windows: Default::default(),
+                webcam: Default::default(),
+                second_screen: Default::default(),
+                registry: Default::default(),
+                channel: None,
+            })),
+        }
+    }
+
+    fn assert_denegado<T: std::fmt::Debug>(resultado: Result<T, FdoError>, metodo: &str) {
+        match resultado {
+            Err(FdoError::Failed(mensaje)) => assert!(
+                mensaje.contains(metodo) && mensaje.contains("no está disponible"),
+                "mensaje inesperado para {metodo}: {mensaje}"
+            ),
+            otro => panic!("{metodo} debía negarse con Failed, dio {otro:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_file_se_niega_sin_tocar_el_archivo() {
+        let r = servicio_vacio()
+            .send_file("cualquiera", "/etc/hostname")
+            .await;
+        assert_denegado(r, "SendFile");
+    }
+
+    #[tokio::test]
+    async fn send_clipboard_se_niega() {
+        let r = servicio_vacio().send_clipboard("texto").await;
+        assert_denegado(r, "SendClipboard");
+    }
+
+    #[tokio::test]
+    async fn set_alias_se_niega() {
+        let r = servicio_vacio().set_alias("serial", "alias").await;
+        assert_denegado(r, "SetAlias");
+    }
+
+    #[tokio::test]
+    async fn forget_device_se_niega() {
+        let r = servicio_vacio().forget_device("serial").await;
+        assert_denegado(r, "ForgetDevice");
+    }
+}
