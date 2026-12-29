@@ -199,7 +199,14 @@ impl ConnectService {
     }
 
     /// Opens an app in its own window.
-    async fn launch_app(&self, serial: &str, package: &str) -> Result<u32, FdoError> {
+    async fn launch_app(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+        serial: &str,
+        package: &str,
+    ) -> Result<u32, FdoError> {
+        caller::authorize_caller(&caller::CONNECT_UI, connection, &header).await?;
         let mut state = self.state.lock().await;
         let device = state.device(serial)?.clone();
 
@@ -223,8 +230,15 @@ impl ConnectService {
             .map_err(|err| FdoError::Failed(err.to_string()))
     }
 
-    async fn stop_app(&self, serial: &str, package: &str) -> bool {
-        self.state.lock().await.windows.stop(serial, package).await
+    async fn stop_app(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+        serial: &str,
+        package: &str,
+    ) -> Result<bool, FdoError> {
+        caller::authorize_caller(&caller::CONNECT_UI, connection, &header).await?;
+        Ok(self.state.lock().await.windows.stop(serial, package).await)
     }
 
     /// Every app open in a window right now.
@@ -243,13 +257,14 @@ impl ConnectService {
     }
 
     /// Renames a device in the settings screen.
-    async fn set_alias(&self, serial: &str, alias: &str) -> bool {
+    async fn set_alias(&self, serial: &str, alias: &str) -> Result<bool, FdoError> {
+        caller::deny("SetAlias")?;
         let mut state = self.state.lock().await;
         let changed = state.registry.set_alias(serial, alias);
         if changed {
             state.registry.save_or_log();
         }
-        changed
+        Ok(changed)
     }
 
     /// Drops a device from the known list.
@@ -258,26 +273,38 @@ impl ConnectService {
     /// and is the thing that actually grants access. Saying otherwise in the
     /// interface would be a lie: revoking for real means "Revoke USB debugging
     /// authorisations" in the phone's developer options.
-    async fn forget_device(&self, serial: &str) -> bool {
+    async fn forget_device(&self, serial: &str) -> Result<bool, FdoError> {
+        caller::deny("ForgetDevice")?;
         let mut state = self.state.lock().await;
         let removed = state.registry.forget(serial);
         if removed {
             state.registry.save_or_log();
         }
-        removed
+        Ok(removed)
     }
 
     // ── Canal de red teléfono↔escritorio ─────────────────────────────────────
     //
-    // Estos métodos deciden con quién se parea y a quién se trata como de
-    // confianza. Como todo lo de este servicio, corren en el bus de **sesión**,
-    // como la persona conectada: cualquier proceso de esa sesión puede llamarlos.
-    // El pareo sólo se confirma desde `confirm_pairing` (la persona local), pero
-    // una llamada a `confirm_pairing` vale tanto como el aislamiento del bus de
-    // sesión —otro proceso de la misma sesión podría hacerla—. Esa frontera la
-    // cierra el confinamiento del proceso (AppArmor), no este servicio; acá no hay
-    // un secreto que un proceso de la sesión no pueda, de todos modos, sacar de
-    // otra forma.
+    // Estos métodos cruzan una frontera de confianza: deciden con quién se parea,
+    // a quién se trata como de confianza y qué puede hacer el teléfono (lanzar
+    // apps, mandar archivos). Como todo lo de este servicio corren en el bus de
+    // **sesión**, donde cualquier proceso de esa sesión puede invocar cualquier
+    // método; para una frontera de confianza eso es demasiado, así que la frontera
+    // se cierra **acá**, en el servicio, no se delega al confinamiento del proceso:
+    //   • Los métodos que ya tienen UI que los consume (`request_pairing`,
+    //     `confirm_pairing`, `launch_app`, `stop_app`) se limitan a esa UI por
+    //     ruta del ejecutable del llamante (`caller::authorize_caller` con
+    //     `caller::CONNECT_UI`), como el toggle de entrada de más abajo.
+    //   • Los que **todavía no tienen** consumidor (`send_file`, `send_clipboard`,
+    //     `unpair_peer`, `forget_device`, `set_alias`) se niegan enteros
+    //     (`caller::deny`, deny-all fail-closed) hasta que aterrice su UI y se les
+    //     ponga una allowlist: no hay a quién dejar pasar, así que no pasa nadie.
+    // El cierre por llamante **dificulta** —no impide— que un proceso de la sesión
+    // los invoque: no cubre a uno que pueda inyectarse en la UI autorizada
+    // (LD_PRELOAD, ptrace según ptrace_scope). El permiso maestro y el confinamiento
+    // del proceso siguen valiendo por encima. La lectura (`list_peers`,
+    // `list_paired_peers`, `peer_input_access`, `peer_battery`) no muta nada y queda
+    // abierta.
 
     /// Los pares del canal que el servicio ve ahora: descubiertos por mDNS,
     /// conectados o pareados. Una fila por par: `device_id`, nombre, categoría,
@@ -322,12 +349,18 @@ impl ConnectService {
     /// Pide parear con un par descubierto. Abre la conexión y le manda el pedido;
     /// las dos pantallas muestran el mismo código. Devuelve si se conocía la
     /// dirección del par para intentarlo.
-    async fn request_pairing(&self, device_id: &str) -> bool {
+    async fn request_pairing(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+        device_id: &str,
+    ) -> Result<bool, FdoError> {
+        caller::authorize_caller(&caller::CONNECT_UI, connection, &header).await?;
         let state = self.state.lock().await;
-        match state.channel.as_ref() {
+        Ok(match state.channel.as_ref() {
             Some(ch) => ch.request_pairing(device_id),
             None => false,
-        }
+        })
     }
 
     /// Confirma o rechaza un pedido de pareo entrante. Al confirmar se fija la
@@ -335,10 +368,12 @@ impl ConnectService {
     async fn confirm_pairing(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
         device_id: &str,
         accept: bool,
-    ) -> bool {
-        channel::confirm_pairing(&self.state, connection, device_id, accept).await
+    ) -> Result<bool, FdoError> {
+        caller::authorize_caller(&caller::CONNECT_UI, connection, &header).await?;
+        Ok(channel::confirm_pairing(&self.state, connection, device_id, accept).await)
     }
 
     /// Deshace el pareo de un par: borra su huella fijada y, si está conectado, le
@@ -353,6 +388,7 @@ impl ConnectService {
         #[zbus(connection)] connection: &zbus::Connection,
         device_id: &str,
     ) -> Result<bool, FdoError> {
+        caller::deny("UnpairPeer")?;
         channel::unpair_peer(&self.state, connection, device_id)
             .await
             .map_err(FdoError::Failed)
@@ -364,7 +400,8 @@ impl ConnectService {
     // del permiso maestro global `input` de vasak-permissions. Corren en el bus
     // de **sesión**, donde cualquier proceso puede invocar cualquier método, así
     // que los dos mutadores se cierran a la UI que ofrece el interruptor
-    // (`caller::authorize_toggle_caller`, allowlist por ruta del ejecutable): un
+    // (`caller::authorize_caller` con `caller::INPUT_TOGGLE`, allowlist por ruta del
+    // ejecutable): un
     // proceso cualquiera de la sesión no debería poder volver a habilitarse el
     // KVM que la persona apagó. El permiso maestro global sigue decidiendo por
     // encima (habilitar un par no lo saltea) y el confinamiento del proceso
@@ -396,7 +433,7 @@ impl ConnectService {
         #[zbus(header)] header: Header<'_>,
         device_id: &str,
     ) -> Result<bool, FdoError> {
-        caller::authorize_toggle_caller(connection, &header).await?;
+        caller::authorize_caller(&caller::INPUT_TOGGLE, connection, &header).await?;
         let changed = channel::revoke_input(&self.state, device_id)
             .await
             .map_err(FdoError::Failed)?;
@@ -419,7 +456,7 @@ impl ConnectService {
         #[zbus(header)] header: Header<'_>,
         device_id: &str,
     ) -> Result<bool, FdoError> {
-        caller::authorize_toggle_caller(connection, &header).await?;
+        caller::authorize_caller(&caller::INPUT_TOGGLE, connection, &header).await?;
         let changed = channel::enable_input(&self.state, device_id)
             .await
             .map_err(FdoError::Failed)?;
@@ -454,8 +491,9 @@ impl ConnectService {
     /// Manda el texto copiado en el escritorio a cada par pareado y conectado.
     /// Devuelve a cuántos llegó. Lo llama el escritorio cuando cambia el
     /// portapapeles local.
-    async fn send_clipboard(&self, text: &str) -> u32 {
-        channel::send_clipboard(&self.state, text).await
+    async fn send_clipboard(&self, text: &str) -> Result<u32, FdoError> {
+        caller::deny("SendClipboard")?;
+        Ok(channel::send_clipboard(&self.state, text).await)
     }
 
     /// Envía un archivo local a un par pareado y conectado. Abre un puerto TLS de
@@ -464,6 +502,7 @@ impl ConnectService {
     /// `file_send_progress` y `file_send_finished`. Error si el archivo no existe o
     /// no es legible, o si no hay un par pareado y conectado con ese id.
     async fn send_file(&self, device_id: &str, path: &str) -> Result<String, FdoError> {
+        caller::deny("SendFile")?;
         channel::send_file(&self.state, device_id, path)
             .await
             .map_err(FdoError::Failed)
