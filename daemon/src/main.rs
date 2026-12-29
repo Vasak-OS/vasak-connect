@@ -257,8 +257,14 @@ impl ConnectService {
     }
 
     /// Renames a device in the settings screen.
-    async fn set_alias(&self, serial: &str, alias: &str) -> Result<bool, FdoError> {
-        caller::deny("SetAlias")?;
+    async fn set_alias(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+        serial: &str,
+        alias: &str,
+    ) -> Result<bool, FdoError> {
+        caller::authorize_caller(&caller::REGISTRY_UI, connection, &header).await?;
         let mut state = self.state.lock().await;
         let changed = state.registry.set_alias(serial, alias);
         if changed {
@@ -273,8 +279,13 @@ impl ConnectService {
     /// and is the thing that actually grants access. Saying otherwise in the
     /// interface would be a lie: revoking for real means "Revoke USB debugging
     /// authorisations" in the phone's developer options.
-    async fn forget_device(&self, serial: &str) -> Result<bool, FdoError> {
-        caller::deny("ForgetDevice")?;
+    async fn forget_device(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+        serial: &str,
+    ) -> Result<bool, FdoError> {
+        caller::authorize_caller(&caller::REGISTRY_UI, connection, &header).await?;
         let mut state = self.state.lock().await;
         let removed = state.registry.forget(serial);
         if removed {
@@ -291,14 +302,15 @@ impl ConnectService {
     // **sesión**, donde cualquier proceso de esa sesión puede invocar cualquier
     // método; para una frontera de confianza eso es demasiado, así que la frontera
     // se cierra **acá**, en el servicio, no se delega al confinamiento del proceso:
-    //   • Los métodos que ya tienen UI que los consume (`request_pairing`,
-    //     `confirm_pairing`, `launch_app`, `stop_app`) se limitan a esa UI por
-    //     ruta del ejecutable del llamante (`caller::authorize_caller` con
-    //     `caller::CONNECT_UI`), como el toggle de entrada de más abajo.
+    //   • Los métodos con UI viva se limitan a ese binario por la ruta del ejecutable
+    //     del llamante (`caller::authorize_caller`): el pareo y las apps
+    //     (`request_pairing`, `confirm_pairing`, `launch_app`, `stop_app`) a
+    //     `caller::CONNECT_UI` (el escritorio), como el toggle de entrada de más abajo;
+    //     y el registro de dispositivos (`set_alias`, `forget_device`) a
+    //     `caller::REGISTRY_UI` (la pantalla de ajustes, su único consumidor).
     //   • Los que **todavía no tienen** consumidor (`send_file`, `send_clipboard`,
-    //     `unpair_peer`, `forget_device`, `set_alias`) se niegan enteros
-    //     (`caller::deny`, deny-all fail-closed) hasta que aterrice su UI y se les
-    //     ponga una allowlist: no hay a quién dejar pasar, así que no pasa nadie.
+    //     `unpair_peer`) se niegan enteros (`caller::deny`, deny-all fail-closed) hasta
+    //     que aterrice su UI y se les ponga una allowlist: no hay a quién dejar pasar.
     // El cierre por llamante **dificulta** —no impide— que un proceso de la sesión
     // los invoque: no cubre a uno que pueda inyectarse en la UI autorizada
     // (LD_PRELOAD, ptrace según ptrace_scope). El permiso maestro y el confinamiento
@@ -1186,15 +1198,9 @@ mod deny_all_tests {
         assert_denegado(r, "SendClipboard");
     }
 
-    #[tokio::test]
-    async fn set_alias_se_niega() {
-        let r = servicio_vacio().set_alias("serial", "alias").await;
-        assert_denegado(r, "SetAlias");
-    }
-
-    #[tokio::test]
-    async fn forget_device_se_niega() {
-        let r = servicio_vacio().forget_device("serial").await;
-        assert_denegado(r, "ForgetDevice");
-    }
+    // `set_alias`/`forget_device` ya no son deny-all: se allowlistean a
+    // `REGISTRY_UI` (vasak-settings, su consumidor vivo). Como los demás métodos con
+    // allowlist, resuelven un pid real por el bus, así que su cableado es glue
+    // (no unit-testeable; lo cubre la revisión de seguridad). El layer puro de
+    // `REGISTRY_UI` se prueba en `caller::tests`.
 }

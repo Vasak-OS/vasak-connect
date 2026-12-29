@@ -55,9 +55,9 @@ pub struct CallerPolicy {
 /// La UI que ofrece el interruptor KVM por par (`enable_input`/`revoke_input`).
 ///
 /// Sólo el escritorio: su menú de paneles es quien muestra el toggle. `vasak-settings`
-/// **no** consume Connect (verificado: sus bridges van a `org.vasak.os.Desktop` y
-/// `ar.net.vasak.os.Assistant`, no a Connect), así que no va en la lista aunque antes
-/// figurara —era más amplio que el consumidor real—.
+/// sí consume Connect (el registro de dispositivos, ver [`REGISTRY_UI`]), pero **no**
+/// llama a `enable_input`/`revoke_input` (verificado), así que no va en esta lista
+/// aunque antes figurara —era más amplio que el consumidor real del toggle—.
 pub const INPUT_TOGGLE: CallerPolicy = CallerPolicy {
     boundary: "el acceso a la entrada (KVM) por par",
     allowed: &["/usr/bin/vasak-desktop"],
@@ -68,6 +68,17 @@ pub const INPUT_TOGGLE: CallerPolicy = CallerPolicy {
 pub const CONNECT_UI: CallerPolicy = CallerPolicy {
     boundary: "el pareo y las apps de Connect",
     allowed: &["/usr/bin/vasak-desktop"],
+};
+
+/// La UI del registro de dispositivos conocidos (`set_alias`, `forget_device`):
+/// renombrar y olvidar un teléfono USB. El consumidor vivo es la pantalla de ajustes
+/// —`vasak-settings`, verificado: su `commands/connect.rs` los llama y el escritorio
+/// no—, así que la allowlist es sólo ese binario. No tocan archivos ni exfiltran: sólo
+/// mutan el `connect.json` propio del servicio; estaban abiertos y acá se los cierra a
+/// su UI (mejor que abiertos, sin romper la pantalla que los usa).
+pub const REGISTRY_UI: CallerPolicy = CallerPolicy {
+    boundary: "el registro de dispositivos conocidos",
+    allowed: &["/usr/bin/vasak-settings"],
 };
 
 impl CallerPolicy {
