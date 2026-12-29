@@ -278,4 +278,64 @@ mod tests {
             otro => panic!("deny debía dar Err(Failed), dio {otro:?}"),
         }
     }
+
+    // Regresiones del endurecimiento: el recorte de la lista y la exactitud de las
+    // allowlists. Si alguien las ensancha, estas pruebas se ponen rojas.
+
+    #[test]
+    fn vasak_settings_ya_no_cruza_el_toggle_ni_la_ui() {
+        let settings = Path::new("/usr/bin/vasak-settings");
+        for (policy, nombre) in [(&INPUT_TOGGLE, "INPUT_TOGGLE"), (&CONNECT_UI, "CONNECT_UI")] {
+            assert!(
+                !policy.is_allowed(settings),
+                "vasak-settings no debería cruzar {nombre}"
+            );
+            assert!(
+                matches!(
+                    policy.decide(Ok(PathBuf::from("/usr/bin/vasak-settings"))),
+                    Err(FdoError::AccessDenied(_))
+                ),
+                "decide debía negar a vasak-settings en {nombre}"
+            );
+        }
+    }
+
+    #[test]
+    fn las_allowlists_son_exactamente_el_escritorio() {
+        for (policy, nombre) in [(&INPUT_TOGGLE, "INPUT_TOGGLE"), (&CONNECT_UI, "CONNECT_UI")] {
+            assert!(
+                policy.is_allowed(Path::new("/usr/bin/vasak-desktop")),
+                "el escritorio debía cruzar {nombre}"
+            );
+            for otro in [
+                "/usr/bin/vasak-settings",
+                "/usr/bin/bash",
+                "/usr/bin/vasak-connect",
+            ] {
+                assert!(
+                    !policy.is_allowed(Path::new(otro)),
+                    "{otro:?} no debía cruzar {nombre}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deny_niega_los_cinco_metodos_sin_consumidor_por_nombre() {
+        for metodo in [
+            "SendFile",
+            "SendClipboard",
+            "UnpairPeer",
+            "ForgetDevice",
+            "SetAlias",
+        ] {
+            match deny(metodo) {
+                Err(FdoError::Failed(mensaje)) => assert!(
+                    mensaje.contains(metodo) && mensaje.contains("no está disponible"),
+                    "mensaje inesperado para {metodo}: {mensaje}"
+                ),
+                otro => panic!("{metodo} debía dar Err(Failed), dio {otro:?}"),
+            }
+        }
+    }
 }
