@@ -15,7 +15,7 @@
 //!
 //! La **decisión** verificable ([`is_authorized_toggle_caller`], [`decide`]) vive
 //! acá, con sus pruebas. La **resolución** del pid a la ruta (glue de bus/`pidfd`/
-//! `/proc`, intesteable sin un proceso real) vive en [`resolve`] y se excluye de
+//! `/proc`, no testeable sin un proceso real) vive en [`resolve`] y se excluye de
 //! la cobertura, con el mismo criterio que `instancia_unica.rs`.
 
 use std::path::{Path, PathBuf};
@@ -35,12 +35,12 @@ pub use resolve::authorize_toggle_caller;
 /// colara.
 ///
 /// INVARIANTE DE EMPAQUETADO: estas dos rutas se instalan como **archivos
-/// regulares** exactamente ahí. La resolución del glue canoniza la ruta, así que
-/// si una receta futura volviera una de ellas un symlink (a `/usr/lib/...` o a un
-/// wrapper), `canonicalize` resolvería al destino, no coincidiría y se negaría a
-/// la UI **real** —una regresión de disponibilidad fail-closed, no un hueco de
-/// seguridad—. Si eso cambia, se ajusta esta lista o se compara por prefijo (como
-/// `SYSTEM_PREFIXES` en `vasak-permissions`).
+/// regulares** exactamente ahí. `/proc/<pid>/exe` devuelve el ejecutable que el
+/// kernel arma ya resuelto, así que si una receta futura volviera una de ellas un
+/// symlink (a `/usr/lib/...` o a un wrapper), la ruta leída sería el destino y no
+/// coincidiría: se negaría a la UI **real** —una regresión de disponibilidad
+/// fail-closed, no un hueco de seguridad—. Si eso cambia, se ajusta esta lista o
+/// se compara por prefijo (como `SYSTEM_PREFIXES` en `vasak-permissions`).
 const AUTHORIZED_TOGGLE_CALLERS: [&str; 2] = ["/usr/bin/vasak-desktop", "/usr/bin/vasak-settings"];
 
 /// Si la ruta de un ejecutable puede voltear el toggle de entrada por par.

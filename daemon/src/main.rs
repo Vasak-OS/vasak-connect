@@ -368,9 +368,10 @@ impl ConnectService {
     // proceso cualquiera de la sesión no debería poder volver a habilitarse el
     // KVM que la persona apagó. El permiso maestro global sigue decidiendo por
     // encima (habilitar un par no lo saltea) y el confinamiento del proceso
-    // (AppArmor) sigue valiendo; el cierre por llamante es la capa que falta
-    // contra un proceso de la misma sesión. La lectura (`peer_input_access`) no
-    // muta nada y queda abierta.
+    // (AppArmor) sigue valiendo; el cierre por llamante **dificulta** —no impide—
+    // que un proceso de la misma sesión toque el toggle: no cubre a uno que pueda
+    // inyectarse en la UI autorizada (LD_PRELOAD, ptrace según ptrace_scope). La
+    // lectura (`peer_input_access`) no muta nada y queda abierta.
 
     /// Revoca el acceso a la entrada (KVM) de un par: deja su estado por par en
     /// `Revoked` y, si está conectado, le suelta cualquier botón apretado. La

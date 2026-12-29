@@ -20,9 +20,14 @@ use super::{decide, is_authorized_toggle_caller, AUTHORIZED_TOGGLE_CALLERS};
 /// Resuelve la ruta del ejecutable detrás del llamante del mensaje actual.
 ///
 /// pid por el bus → `pidfd` para fijar el proceso (el kernel no reusa ese pid
-/// mientras se tiene el descriptor, así que leer `/proc/<pid>/exe` después no es
-/// una carrera) → el enlace del ejecutable, con los symlinks resueltos para no
-/// comparar contra un alias de la ruta instalada.
+/// mientras se tiene el descriptor, así que leer `/proc/<pid>/exe` después apunta
+/// al mismo proceso) → el enlace del ejecutable, que `/proc/<pid>/exe` entrega ya
+/// resuelto (sin symlinks) para no comparar contra un alias de la ruta instalada.
+///
+/// Queda una ventana chica entre que el bus da el pid y el `pidfd_open`: si el
+/// llamante muriera y el pid se reciclara justo ahí, se fijaría otro proceso.
+/// Cerrarla del todo —re-confirmar el remitente o pedir el pidfd atado a la
+/// conexión— es un endurecimiento aparte, fuera de este cambio.
 async fn caller_executable(
     connection: &Connection,
     header: &Header<'_>,
@@ -53,17 +58,17 @@ async fn caller_executable(
     // SAFETY: un descriptor recién devuelto por un `pidfd_open` exitoso.
     let _pidfd = unsafe { OwnedFd::from_raw_fd(raw as std::os::fd::RawFd) };
 
-    // `tokio::fs` (no `std::fs`): estas dos operaciones de archivo son bloqueantes y
-    // corren en una tarea async; `tokio::fs` las manda a un hilo bloqueante para no
-    // frenar el runtime. El `_pidfd` sigue vivo a través de los `await`, así que el
+    // `tokio::fs` (no `std::fs`): leer el symlink es una operación bloqueante y esto
+    // corre en una tarea async; `tokio::fs` la manda a un hilo bloqueante para no
+    // frenar el runtime. El `_pidfd` sigue vivo a través del `await`, así que el
     // proceso queda fijado durante la lectura (la fijación anti-TOCTOU se mantiene).
-    let executable = tokio::fs::read_link(format!("/proc/{pid}/exe"))
+    //
+    // No se canoniza: `/proc/<pid>/exe` ya viene resuelto por el kernel, así que
+    // `canonicalize` sería un no-op que sólo agrega una rama de fallo —y caer a la
+    // ruta cruda en ese fallo contradiría el fail-closed del guard—.
+    tokio::fs::read_link(format!("/proc/{pid}/exe"))
         .await
-        .map_err(|e| format!("no se pudo resolver el ejecutable del proceso {pid}: {e}"))?;
-
-    Ok(tokio::fs::canonicalize(&executable)
-        .await
-        .unwrap_or(executable))
+        .map_err(|e| format!("no se pudo resolver el ejecutable del proceso {pid}: {e}"))
 }
 
 /// Cierra el toggle de entrada por par a los binarios autorizados.
