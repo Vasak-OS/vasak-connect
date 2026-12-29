@@ -3714,10 +3714,30 @@ async fn handle_removed(fullname: &str, state: &Arc<Mutex<State>>, connection: &
 /// saliente nuestro); un `confirm_pairing` sobre un par sin nada pendiente no fija
 /// nada. La decisión (fijar, qué contestarle al par) sale de [`advance_pairing`].
 /// Devuelve si había un pareo pendiente que resolver.
+/// Decide si una confirmación local de pareo puede avanzar. Un `accept` sólo
+/// vale si `verification` reproduce el SAS del intento pendiente: ata la
+/// decisión al intento que de verdad se mostró en las dos pantallas, no a un
+/// `device_id` suelto que podría reciclarse entre intentos. Un rechazo siempre
+/// avanza —cerrar nunca es inseguro—. Fail-closed: en un estado sin SAS
+/// pendiente, un `accept` no avanza. La comparación es en tiempo constante para
+/// no filtrar el SAS por el reloj.
+fn pairing_confirm_allowed(state: &PairingState, verification: &str, accept: bool) -> bool {
+    use subtle::ConstantTimeEq;
+    if !accept {
+        return true;
+    }
+    let pending = match state {
+        PairingState::OutgoingPending { sas, .. } | PairingState::IncomingPending { sas } => sas,
+        _ => return false,
+    };
+    bool::from(pending.as_bytes().ct_eq(verification.as_bytes()))
+}
+
 pub async fn confirm_pairing(
     state: &Arc<Mutex<State>>,
     connection: &zbus::Connection,
     device_id: &str,
+    verification: &str,
     accept: bool,
 ) -> bool {
     // Hacer avanzar la máquina con la confirmación local, leyendo de paso nombre y
@@ -3731,6 +3751,11 @@ pub async fn confirm_pairing(
             return false;
         };
         if matches!(session.pair, PairingState::Idle) {
+            return false;
+        }
+        // Ata el `accept` al SAS mostrado: sin esta puerta, quien pueda llamar al
+        // método podría confirmar un pareo que nunca vio. Fail-closed.
+        if !pairing_confirm_allowed(&session.pair, verification, accept) {
             return false;
         }
         let name = session.name.clone();
@@ -10355,5 +10380,108 @@ mod tests {
             stop_ids.iter().any(|id| id == "s1"),
             "el recolector debe avisar al par con ScreencastStop de s1; recibió: {stop_ids:?}"
         );
+    }
+
+    fn outgoing_pending(sas: &str) -> PairingState {
+        PairingState::OutgoingPending {
+            sas: sas.to_string(),
+            peer_accepted: false,
+        }
+    }
+
+    #[test]
+    fn aceptar_con_el_sas_correcto_avanza_en_un_pareo_saliente() {
+        assert!(pairing_confirm_allowed(
+            &outgoing_pending("123456"),
+            "123456",
+            true
+        ));
+    }
+
+    #[test]
+    fn aceptar_con_el_sas_correcto_avanza_en_un_pareo_entrante() {
+        let state = PairingState::IncomingPending {
+            sas: "654321".to_string(),
+        };
+        assert!(pairing_confirm_allowed(&state, "654321", true));
+    }
+
+    #[test]
+    fn aceptar_con_un_sas_distinto_no_avanza_en_un_pareo_saliente() {
+        assert!(!pairing_confirm_allowed(
+            &outgoing_pending("123456"),
+            "000000",
+            true
+        ));
+    }
+
+    #[test]
+    fn aceptar_con_un_sas_distinto_no_avanza_en_un_pareo_entrante() {
+        let state = PairingState::IncomingPending {
+            sas: "654321".to_string(),
+        };
+        assert!(!pairing_confirm_allowed(&state, "123456", true));
+    }
+
+    #[test]
+    fn aceptar_con_un_sas_vacio_o_de_otro_largo_no_avanza() {
+        assert!(!pairing_confirm_allowed(
+            &outgoing_pending("123456"),
+            "",
+            true
+        ));
+        assert!(!pairing_confirm_allowed(
+            &outgoing_pending("123456"),
+            "12345",
+            true
+        ));
+        assert!(!pairing_confirm_allowed(
+            &outgoing_pending("123456"),
+            "1234567",
+            true
+        ));
+    }
+
+    #[test]
+    fn aceptar_sin_sas_pendiente_no_avanza_en_ningun_estado() {
+        let sin_sas = [
+            PairingState::Idle,
+            PairingState::OutgoingCommitted,
+            PairingState::OutgoingConfirmed {
+                sas: "123456".to_string(),
+            },
+            PairingState::IncomingCommitted {
+                commitment: "abc".to_string(),
+            },
+        ];
+        for state in &sin_sas {
+            assert!(
+                !pairing_confirm_allowed(state, "123456", true),
+                "un accept en {state:?} no debe avanzar"
+            );
+            assert!(!pairing_confirm_allowed(state, "", true));
+        }
+    }
+
+    #[test]
+    fn rechazar_siempre_avanza_en_cualquier_estado() {
+        let estados = [
+            PairingState::Idle,
+            PairingState::OutgoingCommitted,
+            outgoing_pending("123456"),
+            PairingState::OutgoingConfirmed {
+                sas: "123456".to_string(),
+            },
+            PairingState::IncomingCommitted {
+                commitment: "abc".to_string(),
+            },
+            PairingState::IncomingPending {
+                sas: "654321".to_string(),
+            },
+        ];
+        for state in &estados {
+            assert!(pairing_confirm_allowed(state, "000000", false));
+            assert!(pairing_confirm_allowed(state, "", false));
+        }
     }
 }
