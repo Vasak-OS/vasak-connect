@@ -354,8 +354,20 @@ impl ScreencastCodec {
 /// densidad: la salida headless del escritorio nace con ese tamaño, y el
 /// consentimiento nace donde está el hardware. El escritorio contesta con un
 /// [`Message::ScreencastOffer`] tras chequear el permiso por capacidad.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Ya no es `Copy`: lleva `request_id`, que es un `String`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreencastRequest {
+    /// Id que el teléfono genera para ESTE pedido, con el que casa la oferta que
+    /// vuelve. El escritorio lo transporta y lo echa de vuelta en el
+    /// [`Message::ScreencastOffer`], así el teléfono correlaciona la oferta con SU
+    /// pedido aunque haya dos pedidos en vuelo en la misma sesión (connect-mobile#20).
+    /// `#[serde(default)]` para degradar sin romper: un escritorio o un teléfono de una
+    /// versión anterior que no lo manda deserializa con la cadena vacía, en vez de
+    /// fallar; por eso el campo es aditivo y **no** sube [`PROTOCOL_VERSION`] (igual que
+    /// `density` y las teclas de entrada, que viajan desde ya sin bump).
+    #[serde(default)]
+    pub request_id: String,
     /// Ancho en píxeles de la pantalla extendida.
     pub width: u32,
     /// Alto en píxeles de la pantalla extendida.
@@ -462,6 +474,16 @@ pub enum Message {
         /// sesión de control.
         payload_port: u16,
         codec: ScreencastCodec,
+        /// El `request_id` del [`Message::ScreencastRequest`] que originó esta oferta,
+        /// echado de vuelta para que el teléfono la case con SU pedido —y no con otro
+        /// pedido armado al mismo tiempo en la misma sesión (connect-mobile#20)—.
+        /// `None` cuando no hay pedido del teléfono que correlacionar: la pantalla la
+        /// inició el panel del escritorio, o es un escritorio de una versión anterior
+        /// que todavía no lo echa (ahí el teléfono cae a su comportamiento previo). Se
+        /// omite del JSON cuando es `None`, así el mensaje hacia un teléfono viejo queda
+        /// igual que antes; `#[serde(default)]` lo recupera como `None` al recibirlo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     /// Corta la segunda pantalla. La puede mandar cualquiera de las dos puntas: el
     /// teléfono cuando el usuario cierra la pantalla, el escritorio cuando la corta
@@ -734,6 +756,7 @@ mod tests {
     #[test]
     fn el_pedido_de_segunda_pantalla_va_en_snake_case_y_sobrevive_al_viaje() {
         let msg = Message::ScreencastRequest(ScreencastRequest {
+            request_id: "req-abc".into(),
             width: 2400,
             height: 1080,
             refresh_mhz: 60_000,
@@ -743,6 +766,7 @@ mod tests {
             json(&msg),
             serde_json::json!({
                 "type": "screencast_request",
+                "request_id": "req-abc",
                 "width": 2400,
                 "height": 1080,
                 "refresh_mhz": 60000,
@@ -762,6 +786,9 @@ mod tests {
                 id: "s1".into(),
                 payload_port: 40123,
                 codec,
+                // `None` se omite del JSON (skip_serializing_if): el mensaje hacia un
+                // teléfono viejo queda idéntico al de antes del campo.
+                request_id: None,
             };
             assert_eq!(
                 json(&msg),
@@ -774,6 +801,70 @@ mod tests {
             );
             assert_eq!(decode(&encode(&msg)).unwrap(), msg);
             assert_eq!(codec.as_str(), tag);
+        }
+    }
+
+    #[test]
+    fn el_request_id_del_pedido_de_segunda_pantalla_sobrevive_al_viaje() {
+        let msg = Message::ScreencastRequest(ScreencastRequest {
+            request_id: "req-xyz".into(),
+            width: 1,
+            height: 1,
+            refresh_mhz: 60_000,
+            density: 160,
+        });
+        assert_eq!(json(&msg)["request_id"], "req-xyz");
+        match decode(&encode(&msg)).unwrap() {
+            Message::ScreencastRequest(request) => assert_eq!(request.request_id, "req-xyz"),
+            otro => panic!("se esperaba un ScreencastRequest, llegó {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn el_ofrecimiento_con_request_id_lo_serializa_y_sobrevive_al_viaje() {
+        let msg = Message::ScreencastOffer {
+            id: "s1".into(),
+            payload_port: 40123,
+            codec: ScreencastCodec::Mjpeg,
+            request_id: Some("req-xyz".into()),
+        };
+        assert_eq!(json(&msg)["request_id"], "req-xyz");
+        assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+    }
+
+    #[test]
+    fn el_ofrecimiento_sin_request_id_lo_omite_del_json_y_vuelve_como_none() {
+        let msg = Message::ScreencastOffer {
+            id: "s1".into(),
+            payload_port: 40123,
+            codec: ScreencastCodec::H264,
+            request_id: None,
+        };
+        assert!(json(&msg).get("request_id").is_none());
+        assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+    }
+
+    #[test]
+    fn un_pedido_de_un_telefono_viejo_sin_request_id_decodifica_con_cadena_vacia() {
+        let decoded = decode(
+            br#"{"type":"screencast_request","width":1,"height":1,"refresh_mhz":60000,"density":160}"#,
+        )
+        .expect("un pedido sin request_id no debe fallar");
+        match decoded {
+            Message::ScreencastRequest(request) => assert_eq!(request.request_id, ""),
+            otro => panic!("se esperaba un ScreencastRequest, llegó {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn un_ofrecimiento_de_un_escritorio_viejo_sin_request_id_decodifica_como_none() {
+        let decoded = decode(
+            br#"{"type":"screencast_offer","id":"s1","payload_port":40123,"codec":"mjpeg"}"#,
+        )
+        .expect("una oferta sin request_id no debe fallar");
+        match decoded {
+            Message::ScreencastOffer { request_id, .. } => assert_eq!(request_id, None),
+            otro => panic!("se esperaba un ScreencastOffer, llegó {otro:?}"),
         }
     }
 

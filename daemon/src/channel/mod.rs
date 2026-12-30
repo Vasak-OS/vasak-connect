@@ -256,6 +256,14 @@ const SCREENCAST_MAX_REFRESH_MHZ: u32 = 360_000;
 /// de la 5 si mañana el piso baja.
 const SCREENCAST_MIN_PROTOCOL_VERSION: u16 = 5;
 
+/// Tope del largo del `request_id` que manda el teléfono. Es un token de correlación
+/// opaco —un UUID ronda los 36 caracteres—, así que no necesita ser grande. Un par
+/// pareado que mande uno sobre-largo se trata como si no lo hubiera mandado (`None`):
+/// acota lo que el escritorio retiene y refleja, por consistencia con el tope de
+/// [`pure::sanitize_peer_name`] sobre otras cadenas controladas por el par. El tope de
+/// marco ya acota el mensaje entero; esto es defensa en profundidad sobre el campo.
+const SCREENCAST_MAX_REQUEST_ID_LEN: usize = 128;
+
 /// Cuánto se espera a que el par se conecte al puerto de carga de un envío antes
 /// de darlo por fallido. Un par pareado disca apenas recibe el `FileOffer` (como
 /// hace la recepción de este lado), así que es un plazo generoso, no la demora
@@ -4252,6 +4260,13 @@ async fn authorize_and_start_screencast(
         debug!(%device_id, "segunda pantalla: permiso denegado/no consultable o par ya no pareado: no se arranca");
         return;
     }
+    // El teléfono generó un `request_id` para ESTE pedido: se lo pasamos al arranque
+    // para echarlo en la oferta y que el teléfono la case con su pedido
+    // (connect-mobile#20). Vacío = un teléfono de una versión anterior que no lo manda;
+    // sobre-largo = un par que se excede del token de correlación: en los dos casos va
+    // `None` (sin correlación, el teléfono cae a su comportamiento previo), acotando lo
+    // que el escritorio retiene y refleja (ver [`SCREENCAST_MAX_REQUEST_ID_LEN`]).
+    let request_id = correlatable_request_id(request.request_id);
     if let Err(err) = start_second_screen_stream(
         &state,
         &connection,
@@ -4262,11 +4277,18 @@ async fn authorize_and_start_screencast(
         request.refresh_mhz,
         request.density,
         fingerprint,
+        request_id,
     )
     .await
     {
         debug!(%device_id, %err, "no se pudo arrancar la segunda pantalla");
     }
+}
+
+/// Decide qué `request_id` del teléfono se echa en la oferta: vacío o más largo que
+/// [`SCREENCAST_MAX_REQUEST_ID_LEN`] no sirve para correlacionar y va `None`.
+fn correlatable_request_id(request_id: String) -> Option<String> {
+    Some(request_id).filter(|rid| !rid.is_empty() && rid.len() <= SCREENCAST_MAX_REQUEST_ID_LEN)
 }
 
 /// Valida la geometría pedida para una segunda pantalla antes de tocar Wayfire o
@@ -4336,6 +4358,10 @@ async fn start_second_screen_stream(
     refresh_mhz: u32,
     density: u32,
     expected_fingerprint: String,
+    // El `request_id` del `ScreencastRequest` del teléfono, que se echa en el
+    // `ScreencastOffer` para la correlación (connect-mobile#20). `None` por la vía de
+    // D-Bus (el panel del escritorio): no hay pedido del teléfono que casar.
+    request_id: Option<String>,
 ) -> Result<(), String> {
     // 0) Acotar la geometría que llegó de afuera ANTES de tocar Wayfire o lanzar el
     //    helper: sin esto, un pedido con dimensiones absurdas haría que el compositor
@@ -4402,6 +4428,7 @@ async fn start_second_screen_stream(
         session_id,
         &id,
         expected_fingerprint,
+        request_id,
         stdout,
     )
     .await
@@ -4523,6 +4550,9 @@ async fn offer_and_serve_screencast(
     session_id: u64,
     id: &str,
     expected_fingerprint: String,
+    // El `request_id` del pedido del teléfono, para echarlo en el `ScreencastOffer`;
+    // `None` si la pantalla la inició el panel del escritorio (no hay pedido que casar).
+    request_id: Option<String>,
     stdout: ChildStdout,
 ) -> Result<(), String> {
     // Identidad del canal para el TLS del puerto de video (mismo config de servidor
@@ -4577,6 +4607,10 @@ async fn offer_and_serve_screencast(
                 id: id.to_string(),
                 payload_port: port,
                 codec: ScreencastCodec::Mjpeg,
+                // Se echa de vuelta el `request_id` del pedido del teléfono (si lo
+                // hubo) para que case la oferta con SU pedido (connect-mobile#20); es
+                // `None` cuando la pantalla la inició el panel del escritorio.
+                request_id,
             }))
             .is_err()
         {
@@ -4866,6 +4900,8 @@ pub async fn request_second_screen(
         refresh_mhz,
         density,
         fingerprint,
+        // Vía del panel del escritorio: no hay pedido del teléfono que correlacionar.
+        None,
     )
     .await
 }
@@ -7177,9 +7213,17 @@ mod tests {
             .spawn()
             .expect("lanza sleep");
         let stdout = helper.stdout.take().unwrap();
-        let result =
-            offer_and_serve_screencast(state, connection, "par", 7, id, String::new(), stdout)
-                .await;
+        let result = offer_and_serve_screencast(
+            state,
+            connection,
+            "par",
+            7,
+            id,
+            String::new(),
+            None,
+            stdout,
+        )
+        .await;
         let _ = helper.kill().await;
         result
     }
@@ -7294,9 +7338,18 @@ mod tests {
             .expect("lanza sleep");
         let stdout = helper.stdout.take().unwrap();
 
-        offer_and_serve_screencast(&state, &connection, "par", 7, "s1", String::new(), stdout)
-            .await
-            .expect("la oferta sale");
+        offer_and_serve_screencast(
+            &state,
+            &connection,
+            "par",
+            7,
+            "s1",
+            String::new(),
+            None,
+            stdout,
+        )
+        .await
+        .expect("la oferta sale");
         let port = offered_port(&mut rx);
         assert!(
             TcpListener::bind(("0.0.0.0", port)).await.is_err(),
@@ -7311,6 +7364,80 @@ mod tests {
         );
         let _ = helper.kill().await;
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[test]
+    fn el_request_id_vacio_o_sobre_largo_no_se_correlaciona() {
+        assert_eq!(correlatable_request_id(String::new()), None);
+        let uuid = "123e4567-e89b-12d3-a456-426614174000".to_string();
+        assert_eq!(correlatable_request_id(uuid.clone()), Some(uuid));
+        let at_limit = "a".repeat(SCREENCAST_MAX_REQUEST_ID_LEN);
+        assert_eq!(correlatable_request_id(at_limit.clone()), Some(at_limit));
+        let too_long = "a".repeat(SCREENCAST_MAX_REQUEST_ID_LEN + 1);
+        assert_eq!(correlatable_request_id(too_long), None);
+    }
+
+    fn offered_request_id(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> Option<String> {
+        loop {
+            if let Outbound::Send(Message::ScreencastOffer { request_id, .. }) =
+                rx.try_recv().expect("se encola la oferta")
+            {
+                break request_id;
+            }
+        }
+    }
+
+    // Ofrece la pantalla con el `request_id` dado y devuelve el que salió en la oferta.
+    async fn offer_with_request_id(request_id: Option<String>) -> Option<String> {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
+        start_bridge(&mut *state.lock().await, 7);
+        let mut helper = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("lanza sleep");
+        let stdout = helper.stdout.take().unwrap();
+
+        offer_and_serve_screencast(
+            &state,
+            &connection,
+            "par",
+            7,
+            "s1",
+            String::new(),
+            request_id,
+            stdout,
+        )
+        .await
+        .expect("la oferta sale");
+        let offered = offered_request_id(&mut rx);
+
+        state.lock().await.second_screen.stop().await;
+        let _ = helper.kill().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+        offered
+    }
+
+    #[tokio::test]
+    async fn la_oferta_de_segunda_pantalla_echa_el_request_id_del_pedido() {
+        assert_eq!(
+            offer_with_request_id(Some("req-xyz".into())).await,
+            Some("req-xyz".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn la_oferta_de_segunda_pantalla_sin_pedido_del_telefono_no_lleva_request_id() {
+        assert_eq!(offer_with_request_id(None).await, None);
     }
 
     // Un `stop` justo antes de la oferta: el flujo se cortó tras `start()`. La oferta
@@ -7401,6 +7528,7 @@ mod tests {
             60_000,
             1,
             String::new(),
+            None,
         )
         .await
         .unwrap_err();
