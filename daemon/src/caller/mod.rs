@@ -145,19 +145,25 @@ pub fn deny(method: &str) -> Result<(), FdoError> {
 /// El pid que un `pidfd` fija, leído del texto de `/proc/self/fdinfo/<fd>`.
 ///
 /// El bus entrega —cuando lo soporta (`SO_PEERPIDFD`)— un `pidfd` atado a la
-/// conexión del llamante: mientras se lo tenga, el kernel no reusa ese pid, así que
-/// el número que sale de su `fdinfo` nombra al par real de la conexión sin la
-/// ventana de reciclado del pid suelto. La línea es `Pid:\t<n>`, y vale `-1` cuando
-/// el proceso ya salió; un pid ausente, no numérico o `<= 0` se trata como «no hay
-/// a quién fijar» y la resolución falla cerrado.
+/// conexión del llamante. El `pidfd` referencia al **proceso** (su `struct pid`), no
+/// al número: señalarlo o esperarlo por el descriptor nunca cae en un extraño aunque
+/// el número se reutilice. Pero el número en sí **se libera cuando el proceso se
+/// cosecha** (reap) aunque se tenga el descriptor, y ahí el `fdinfo` pasa a mostrar
+/// `Pid: -1`. Esa transición a `-1` es justo lo que deja detectar el reciclado
+/// releyendo el `fdinfo` ([`pidfd_still_pins`]); leer el pid de acá, por sí solo, no
+/// cierra la ventana de `/proc/<pid>` por número.
 ///
-/// Función pura sobre el texto del `fdinfo` —la parte verificable de leer el
-/// `pidfd`—; la lectura del archivo (glue) vive en [`resolve`].
+/// La línea es `Pid:\t<n>`; vale `-1` cuando el proceso ya se cosechó. Un pid
+/// ausente, no numérico o `<= 0` se trata como «no hay a quién fijar» y la resolución
+/// falla cerrado. Se parsea como `i32` (el tipo de `pid_t`): un valor fuera de rango
+/// —incluido el `-1` del reap— no pasa el `> 0`. Función pura sobre el texto del
+/// `fdinfo` —la parte verificable de leer el `pidfd`—; la lectura del archivo (glue)
+/// vive en [`resolve`].
 pub(crate) fn parse_pidfd_pid(fdinfo: &str) -> Option<u32> {
     fdinfo
         .lines()
         .find_map(|line| line.strip_prefix("Pid:"))
-        .and_then(|rest| rest.trim().parse::<i64>().ok())
+        .and_then(|rest| rest.trim().parse::<i32>().ok())
         .filter(|pid| *pid > 0)
         .map(|pid| pid as u32)
 }
@@ -167,11 +173,30 @@ pub(crate) fn parse_pidfd_pid(fdinfo: &str) -> Option<u32> {
 /// Camino de reserva para un bus sin `SO_PEERPIDFD`: después del `pidfd_open` se le
 /// vuelve a preguntar al bus el pid del remitente. El nombre único de una conexión
 /// (`:1.N`) no se reusa, así que si el llamante original murió su nombre queda sin
-/// dueño y la re-consulta falla (`None`) o devuelve otro pid; sólo si vuelve el
-/// mismo pid el proceso fijado es el llamante real y no uno que heredó su número.
+/// dueño y la re-consulta falla (`None`) o devuelve otro pid; sólo si vuelve el mismo
+/// pid el proceso fijado era el llamante real y no uno que ya heredó su número en la
+/// ventana previa al `pidfd_open`. Cierra esa ventana «previa»; la ventana «posterior»
+/// (reap entre la lectura del exe y su confirmación) la cierra [`pidfd_still_pins`].
 /// Función pura; la re-consulta al bus (glue) vive en [`resolve`].
 pub(crate) fn sender_still_owner(pinned_pid: u32, requeried_pid: Option<u32>) -> bool {
     requeried_pid == Some(pinned_pid)
+}
+
+/// Si el `pidfd` sigue fijando el mismo proceso tras leerle el ejecutable.
+///
+/// El `pidfd` mantiene vivo el `struct pid`, pero **no reserva el número**: cuando el
+/// proceso se cosecha, el kernel libera el número (y el `fdinfo` del `pidfd` pasa a
+/// `Pid: -1`) aunque se tenga el descriptor. Entre leer el pid del `fdinfo` y leer
+/// `/proc/<pid>/exe` queda una ventana: si el proceso saliera, se cosechara y el
+/// número lo tomara un binario autorizado justo ahí, se leería el ejecutable
+/// equivocado. Releyendo el `fdinfo` del **mismo** `pidfd` después y exigiendo que
+/// siga mostrando el mismo pid (no `-1`) se cierra: vivo → leo → sigue vivo ⟹ no hubo
+/// reap —ni, por lo tanto, reciclado del número— entre medio. Mismo criterio que el
+/// cruce `(pid, start_time)` de `vasak-permissions` (`identity.rs`, `capture_subject`),
+/// que tampoco confía en el `pidfd` para fijar el número. Función pura; las lecturas
+/// del `fdinfo` (glue) viven en [`resolve`].
+pub(crate) fn pidfd_still_pins(pinned_pid: u32, rechecked_pid: Option<u32>) -> bool {
+    rechecked_pid == Some(pinned_pid)
 }
 
 #[cfg(test)]
