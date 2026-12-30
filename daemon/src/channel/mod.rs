@@ -5195,6 +5195,7 @@ mod tests {
         Arc::new(Mutex::new(State {
             devices: HashMap::new(),
             apps: HashMap::new(),
+            icon_gen: HashMap::new(),
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),
@@ -5366,6 +5367,7 @@ mod tests {
         let state = Arc::new(Mutex::new(State {
             devices: HashMap::new(),
             apps: HashMap::new(),
+            icon_gen: HashMap::new(),
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),
@@ -5460,6 +5462,7 @@ mod tests {
         Arc::new(Mutex::new(State {
             devices: HashMap::new(),
             apps: HashMap::new(),
+            icon_gen: HashMap::new(),
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),
@@ -6980,6 +6983,7 @@ mod tests {
         let state = Arc::new(Mutex::new(State {
             devices: HashMap::new(),
             apps: HashMap::new(),
+            icon_gen: HashMap::new(),
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),
@@ -7594,6 +7598,7 @@ mod tests {
         State {
             devices: HashMap::new(),
             apps: HashMap::new(),
+            icon_gen: HashMap::new(),
             cameras: HashMap::new(),
             windows: Default::default(),
             webcam: Default::default(),

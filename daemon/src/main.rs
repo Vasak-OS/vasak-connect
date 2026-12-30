@@ -85,6 +85,14 @@ struct State {
     /// Cached per device. Listing takes seconds, and the menu is opened far
     /// more often than apps are installed.
     apps: HashMap<String, Vec<App>>,
+    /// El número de la última extracción de íconos lanzada por serial.
+    ///
+    /// La extracción corre en segundo plano y puede tardar hasta su techo, así
+    /// que dos `list_apps(refresh)` solapados dejan dos tareas vivas. Cada una se
+    /// lleva un número al nacer; al terminar, sólo la que sigue siendo la última
+    /// (su número coincide con éste) actualiza el caché y emite la señal. Las
+    /// superadas se callan, para que el menú no reciba señales rancias.
+    icon_gen: HashMap<String, u64>,
     /// Cached like the app list, and for the same reason: enumerating sensor
     /// modes takes seconds. Camera hardware does not change while a phone is
     /// plugged in, so this only needs dropping when the device leaves.
@@ -145,7 +153,19 @@ impl ConnectService {
     /// Answers from cache when it can. `refresh` forces a re-read, which is
     /// what the menu should do after the person installs something on the
     /// phone — there is no signal for that.
-    async fn list_apps(&self, serial: &str, refresh: bool) -> Result<Vec<App>, FdoError> {
+    ///
+    /// Los íconos son un extra best-effort y **nunca** bloquean esta llamada:
+    /// devuelve la lista enumerada ya, con los íconos que haya en el caché en
+    /// disco, y lanza la extracción en segundo plano. Cuando termina, actualiza
+    /// el caché y emite [`ConnectService::apps_updated`] para que el menú abierto
+    /// repinte releyendo `list_apps`. Antes esperaba a la extracción y, con caché
+    /// frío, un teléfono trabado colgaba la primera apertura hasta su techo.
+    async fn list_apps(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        serial: &str,
+        refresh: bool,
+    ) -> Result<Vec<App>, FdoError> {
         {
             let state = self.state.lock().await;
             let device = state.device(serial)?;
@@ -174,7 +194,7 @@ impl ConnectService {
             .await
             .map_err(|err| FdoError::Failed(err.to_string()))?;
 
-        let mut apps: Vec<App> = listed
+        let apps: Vec<App> = listed
             .into_iter()
             .map(|(package, label, system)| App {
                 package,
@@ -184,17 +204,40 @@ impl ConnectService {
             })
             .collect();
 
-        // Los íconos son un extra: si la extracción falla —adb caído, el
-        // teléfono se desenchufó a mitad— el menú igual se arma con el ícono de
-        // tema o la inicial, así que el error no se propaga, sólo se anota.
+        // La lista ya enumerada se cachea y se devuelve de inmediato, con los
+        // íconos que haya en disco; la extracción no la retiene. `prime_apps`
+        // además se lleva el número de esta corrida para el trabajo de fondo.
         let packages: Vec<String> = apps.iter().map(|app| app.package.clone()).collect();
-        if let Err(err) = icon_extract::extract_icons(serial, &packages).await {
-            warn!(%serial, %err, "no se pudieron extraer los íconos de las apps");
-        }
-        icons::fill(&mut apps, &icons::cache_dir(serial));
+        let (apps, generation) = {
+            let mut state = self.state.lock().await;
+            prime_apps(&mut state, serial, apps)
+        };
 
-        let mut state = self.state.lock().await;
-        state.apps.insert(serial.to_string(), apps.clone());
+        // La extracción corre en segundo plano: empuja el extractor al teléfono,
+        // baja los PNG y, al terminar, vuelca los íconos nuevos sobre el caché y
+        // avisa al menú. Best-effort de verdad — si falla (adb caído, el teléfono
+        // se desenchufó) el menú ya se armó con el ícono de tema o la inicial, y
+        // el error sólo se anota. El candado de `State` nunca cruza la extracción.
+        let state = self.state.clone();
+        let connection = connection.clone();
+        let serial = serial.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = icon_extract::extract_icons(&serial, &packages).await {
+                warn!(%serial, %err, "no se pudieron extraer los íconos de las apps");
+            }
+
+            let outcome = {
+                let mut state = state.lock().await;
+                apply_extracted_icons(&mut state, &serial, generation)
+            };
+
+            if matches!(outcome, IconRefreshOutcome::Emit) {
+                if let Ok(emitter) = SignalEmitter::new(&connection, SERVICE_PATH) {
+                    let _ = ConnectService::apps_updated(&emitter, &serial).await;
+                }
+            }
+        });
+
         Ok(apps)
     }
 
@@ -730,6 +773,17 @@ impl ConnectService {
         package: &str,
     ) -> zbus::Result<()>;
 
+    /// Los íconos de las apps de un dispositivo terminaron de extraerse y el
+    /// caché quedó actualizado.
+    ///
+    /// `list_apps` devuelve de inmediato con los íconos que haya en disco y lanza
+    /// la extracción en segundo plano; esta señal avisa cuando terminó, para que
+    /// el menú abierto repinte releyendo [`ConnectService::list_apps`] (que ahora
+    /// contesta al instante desde el caché). La primera apertura con caché frío
+    /// muestra iniciales y, un instante después, los íconos reales.
+    #[zbus(signal)]
+    async fn apps_updated(emitter: &SignalEmitter<'_>, serial: &str) -> zbus::Result<()>;
+
     /// The bridge started, stopped, or died on its own.
     ///
     /// The last case is why this is a signal and not just a return value: the
@@ -848,6 +902,55 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// Everything funnels through here — udev events, the periodic sweep, the
 /// initial scan — so there is one place where a device is considered to have
 /// arrived or left, instead of three that can disagree.
+/// Qué hacer con una extracción de íconos que terminó, ya decidido sin tocar el
+/// teléfono.
+#[derive(Debug, PartialEq, Eq)]
+enum IconRefreshOutcome {
+    /// Emitir `AppsUpdated(serial)`: este trabajo es el último y el dispositivo
+    /// sigue conectado.
+    Emit,
+    /// Callarse: lo superó un `list_apps(refresh)` más nuevo, o el dispositivo se
+    /// fue a mitad de la extracción.
+    Skip,
+}
+
+/// Cachea la lista recién enumerada y prepara la extracción en segundo plano.
+///
+/// Rellena los íconos con lo que ya haya en el caché en disco (vacío la primera
+/// vez), guarda la lista en `state.apps` para que las siguientes llamadas
+/// contesten al instante, y le asigna a esta corrida el próximo número de
+/// extracción del serial. Devuelve la lista para devolverla ya y el número para
+/// el trabajo de fondo. No toca adb ni el teléfono.
+fn prime_apps(state: &mut State, serial: &str, mut apps: Vec<App>) -> (Vec<App>, u64) {
+    icons::fill(&mut apps, &icons::cache_dir(serial));
+    state.apps.insert(serial.to_string(), apps.clone());
+    let generation = state
+        .icon_gen
+        .entry(serial.to_string())
+        .and_modify(|gen| *gen += 1)
+        .or_insert(1);
+    (apps, *generation)
+}
+
+/// Vuelca sobre el caché los íconos recién extraídos y decide si emitir la señal.
+///
+/// Corre al terminar la extracción, con el candado tomado y sin tocar el
+/// teléfono: relee los PNG del caché en disco sobre la lista ya cacheada. Se
+/// calla —y no emite— si un `list_apps(refresh)` más nuevo tomó el relevo (su
+/// número ya no coincide) o si el dispositivo se desconectó a mitad
+/// (`refresh_devices` sacó su entrada de `state.apps`): emitir ahí mandaría al
+/// menú a releer una lista rancia o de un teléfono que ya no está.
+fn apply_extracted_icons(state: &mut State, serial: &str, generation: u64) -> IconRefreshOutcome {
+    if state.icon_gen.get(serial).copied() != Some(generation) {
+        return IconRefreshOutcome::Skip;
+    }
+    let Some(apps) = state.apps.get_mut(serial) else {
+        return IconRefreshOutcome::Skip;
+    };
+    icons::fill(apps, &icons::cache_dir(serial));
+    IconRefreshOutcome::Emit
+}
+
 async fn refresh_devices(
     state: &Arc<Mutex<State>>,
     emitter: &SignalEmitter<'_>,
@@ -921,6 +1024,12 @@ async fn refresh_devices(
 
         // The app list belongs to a device that is no longer here; keeping it
         // would show a menu for a phone that is gone.
+        //
+        // `icon_gen` se deja a propósito: es monótono y, al sacar la entrada de
+        // `apps`, una extracción en vuelo de este teléfono ya corta en
+        // `apply_extracted_icons` (no encuentra su lista). Borrar el número
+        // dejaría que un reenchufe lo reiniciara en 1 y una tarea vieja volviera
+        // a coincidir con una nueva — justo la señal rancia que evita.
         for serial in &gone {
             state.apps.remove(serial);
             state.cameras.remove(serial);
@@ -998,6 +1107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(State {
         devices: HashMap::new(),
         apps: HashMap::new(),
+        icon_gen: HashMap::new(),
         cameras: HashMap::new(),
         windows: WindowManager::default(),
         webcam: WebcamBridge::default(),
@@ -1173,6 +1283,7 @@ mod deny_all_tests {
             state: Arc::new(Mutex::new(State {
                 devices: HashMap::new(),
                 apps: HashMap::new(),
+                icon_gen: HashMap::new(),
                 cameras: HashMap::new(),
                 windows: Default::default(),
                 webcam: Default::default(),
