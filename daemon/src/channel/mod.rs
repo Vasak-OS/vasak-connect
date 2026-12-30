@@ -256,6 +256,14 @@ const SCREENCAST_MAX_REFRESH_MHZ: u32 = 360_000;
 /// de la 5 si mañana el piso baja.
 const SCREENCAST_MIN_PROTOCOL_VERSION: u16 = 5;
 
+/// Tope del largo del `request_id` que manda el teléfono. Es un token de correlación
+/// opaco —un UUID ronda los 36 caracteres—, así que no necesita ser grande. Un par
+/// pareado que mande uno sobre-largo se trata como si no lo hubiera mandado (`None`):
+/// acota lo que el escritorio retiene y refleja, por consistencia con el tope de
+/// [`pure::sanitize_peer_name`] sobre otras cadenas controladas por el par. El tope de
+/// marco ya acota el mensaje entero; esto es defensa en profundidad sobre el campo.
+const SCREENCAST_MAX_REQUEST_ID_LEN: usize = 128;
+
 /// Cuánto se espera a que el par se conecte al puerto de carga de un envío antes
 /// de darlo por fallido. Un par pareado disca apenas recibe el `FileOffer` (como
 /// hace la recepción de este lado), así que es un plazo generoso, no la demora
@@ -4254,9 +4262,12 @@ async fn authorize_and_start_screencast(
     }
     // El teléfono generó un `request_id` para ESTE pedido: se lo pasamos al arranque
     // para echarlo en la oferta y que el teléfono la case con su pedido
-    // (connect-mobile#20). Vacío = un teléfono de una versión anterior que no lo manda:
-    // `None`, sin correlación (el teléfono cae a su comportamiento previo).
-    let request_id = Some(request.request_id).filter(|rid| !rid.is_empty());
+    // (connect-mobile#20). Vacío = un teléfono de una versión anterior que no lo manda;
+    // sobre-largo = un par que se excede del token de correlación: en los dos casos va
+    // `None` (sin correlación, el teléfono cae a su comportamiento previo), acotando lo
+    // que el escritorio retiene y refleja (ver [`SCREENCAST_MAX_REQUEST_ID_LEN`]).
+    let request_id = Some(request.request_id)
+        .filter(|rid| !rid.is_empty() && rid.len() <= SCREENCAST_MAX_REQUEST_ID_LEN);
     if let Err(err) = start_second_screen_stream(
         &state,
         &connection,
