@@ -142,6 +142,38 @@ pub fn deny(method: &str) -> Result<(), FdoError> {
     )))
 }
 
+/// El pid que un `pidfd` fija, leído del texto de `/proc/self/fdinfo/<fd>`.
+///
+/// El bus entrega —cuando lo soporta (`SO_PEERPIDFD`)— un `pidfd` atado a la
+/// conexión del llamante: mientras se lo tenga, el kernel no reusa ese pid, así que
+/// el número que sale de su `fdinfo` nombra al par real de la conexión sin la
+/// ventana de reciclado del pid suelto. La línea es `Pid:\t<n>`, y vale `-1` cuando
+/// el proceso ya salió; un pid ausente, no numérico o `<= 0` se trata como «no hay
+/// a quién fijar» y la resolución falla cerrado.
+///
+/// Función pura sobre el texto del `fdinfo` —la parte verificable de leer el
+/// `pidfd`—; la lectura del archivo (glue) vive en [`resolve`].
+pub(crate) fn parse_pidfd_pid(fdinfo: &str) -> Option<u32> {
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .and_then(|rest| rest.trim().parse::<i64>().ok())
+        .filter(|pid| *pid > 0)
+        .map(|pid| pid as u32)
+}
+
+/// Si, tras fijar el proceso, la conexión del remitente sigue siendo suya.
+///
+/// Camino de reserva para un bus sin `SO_PEERPIDFD`: después del `pidfd_open` se le
+/// vuelve a preguntar al bus el pid del remitente. El nombre único de una conexión
+/// (`:1.N`) no se reusa, así que si el llamante original murió su nombre queda sin
+/// dueño y la re-consulta falla (`None`) o devuelve otro pid; sólo si vuelve el
+/// mismo pid el proceso fijado es el llamante real y no uno que heredó su número.
+/// Función pura; la re-consulta al bus (glue) vive en [`resolve`].
+pub(crate) fn sender_still_owner(pinned_pid: u32, requeried_pid: Option<u32>) -> bool {
+    requeried_pid == Some(pinned_pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
