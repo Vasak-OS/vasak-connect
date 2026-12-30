@@ -421,4 +421,70 @@ mod tests {
             otro => panic!("un fallo de resolución debía dar AccessDenied, dio {otro:?}"),
         }
     }
+
+    const FDINFO_REAL: &str =
+        "pos:\t0\nflags:\t02000000\nmnt_id:\t15\nino:\t1051\nPid:\t4242\nNSpid:\t4242\t7\n";
+
+    #[test]
+    fn el_pid_se_lee_de_la_linea_pid_del_fdinfo() {
+        assert_eq!(parse_pidfd_pid("Pid:\t1234\n"), Some(1234));
+        assert_eq!(parse_pidfd_pid("Pid:\t1234"), Some(1234));
+    }
+
+    #[test]
+    fn el_pid_sale_del_campo_correcto_en_un_fdinfo_realista() {
+        assert_eq!(parse_pidfd_pid(FDINFO_REAL), Some(4242));
+    }
+
+    #[test]
+    fn nspid_no_se_confunde_con_pid() {
+        // Sin línea `Pid:` el `NSpid:` no debe servir de reemplazo.
+        assert_eq!(parse_pidfd_pid("flags:\t02000000\nNSpid:\t4242\t7\n"), None);
+        // Y con `NSpid:` antes de `Pid:` gana el valor de `Pid:`.
+        assert_eq!(parse_pidfd_pid("NSpid:\t9\t1\nPid:\t55\n"), Some(55));
+    }
+
+    #[test]
+    fn un_proceso_ya_salido_no_da_pid() {
+        assert_eq!(parse_pidfd_pid("Pid:\t-1\nNSpid:\t-1\n"), None);
+    }
+
+    #[test]
+    fn el_pid_cero_se_descarta() {
+        assert_eq!(parse_pidfd_pid("Pid:\t0\n"), None);
+    }
+
+    #[test]
+    fn un_fdinfo_sin_pid_o_basura_no_da_pid() {
+        assert_eq!(parse_pidfd_pid(""), None);
+        assert_eq!(parse_pidfd_pid("pos:\t0\nflags:\t02000000\n"), None);
+        assert_eq!(parse_pidfd_pid("Pid:\n"), None);
+        assert_eq!(parse_pidfd_pid("Pid:\tabc\n"), None);
+        assert_eq!(parse_pidfd_pid("Pid:\t12x\n"), None);
+        assert_eq!(parse_pidfd_pid("basura sin formato"), None);
+        // Fuera de rango de u32 / i64: no debe desbordar ni entrar en pánico.
+        assert_eq!(parse_pidfd_pid("Pid:\t99999999999999999999\n"), None);
+    }
+
+    #[test]
+    fn el_pid_tolera_espacios_y_tabs_alrededor() {
+        assert_eq!(parse_pidfd_pid("Pid:   77  \n"), Some(77));
+        assert_eq!(parse_pidfd_pid("Pid:\t\t88\t\n"), Some(88));
+    }
+
+    #[test]
+    fn el_mismo_pid_re_consultado_confirma_al_dueno() {
+        assert!(sender_still_owner(1234, Some(1234)));
+    }
+
+    #[test]
+    fn otro_pid_re_consultado_niega() {
+        assert!(!sender_still_owner(1234, Some(4321)));
+    }
+
+    #[test]
+    fn una_conexion_sin_dueno_niega() {
+        // El llamante murió: su nombre único quedó sin dueño y no hay a quién confiar.
+        assert!(!sender_still_owner(1234, None));
+    }
 }
