@@ -512,4 +512,28 @@ mod tests {
         // El llamante murió: su nombre único quedó sin dueño y no hay a quién confiar.
         assert!(!sender_still_owner(1234, None));
     }
+    #[test]
+    fn el_pidfd_que_sigue_fijando_el_mismo_pid_confirma() {
+        assert!(pidfd_still_pins(1234, Some(1234)));
+    }
+
+    #[test]
+    fn un_pidfd_cosechado_niega() {
+        // El fdinfo pasó a `Pid: -1`: el proceso se cosechó, su número pudo reciclarse.
+        assert!(!pidfd_still_pins(1234, None));
+    }
+
+    #[test]
+    fn un_pidfd_que_fija_otro_pid_niega() {
+        assert!(!pidfd_still_pins(1234, Some(4321)));
+    }
+
+    #[test]
+    fn la_relectura_del_fdinfo_detecta_la_cosecha_y_confirma_al_vivo() {
+        assert!(!pidfd_still_pins(
+            1234,
+            parse_pidfd_pid("Pid:\t-1\nNSpid:\t-1\n")
+        ));
+        assert!(pidfd_still_pins(1234, parse_pidfd_pid("Pid:\t1234\n")));
+    }
 }
