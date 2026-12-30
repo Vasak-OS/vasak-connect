@@ -1272,6 +1272,184 @@ mod tests {
     }
 }
 
+/// `list_apps` contesta sin esperar la extracción de íconos, y la señal
+/// `AppsUpdated` sólo sale si el trabajo de fondo sigue siendo el último y el
+/// dispositivo sigue conectado. Todo se prueba sobre las dos funciones puras,
+/// sin adb, sin teléfono y sin bus.
+#[cfg(test)]
+mod icon_refresh_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn estado_vacio() -> State {
+        State {
+            devices: HashMap::new(),
+            apps: HashMap::new(),
+            icon_gen: HashMap::new(),
+            cameras: HashMap::new(),
+            windows: Default::default(),
+            webcam: Default::default(),
+            second_screen: Default::default(),
+            registry: Default::default(),
+            channel: None,
+        }
+    }
+
+    fn app(package: &str) -> App {
+        App {
+            package: package.to_string(),
+            label: package.to_string(),
+            system: false,
+            icon: String::new(),
+        }
+    }
+
+    fn lista() -> Vec<App> {
+        vec![app("org.uno"), app("org.dos")]
+    }
+
+    /// Corre `cuerpo` con `XDG_CACHE_HOME` apuntando a un directorio temporal,
+    /// tomando el mismo candado que las pruebas de `icons.rs` (la variable es
+    /// global al proceso) y restaurándola aunque `cuerpo` entre en pánico.
+    fn con_cache<T>(cuerpo: impl FnOnce(&Path) -> T) -> T {
+        let _guarda = icons::tests::ENTORNO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previo = std::env::var_os("XDG_CACHE_HOME");
+        let base = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", base.path());
+        let resultado =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cuerpo(base.path())));
+        match previo {
+            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        match resultado {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    /// Deja un PNG en el caché del serial, como lo haría la extracción.
+    fn soltar_png(serial: &str, package: &str) -> String {
+        let dir = icons::cache_dir(serial);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ruta = dir.join(icons::file_name(package));
+        std::fs::write(&ruta, b"png").unwrap();
+        ruta.to_string_lossy().into_owned()
+    }
+
+    fn icono_de(state: &State, serial: &str, package: &str) -> String {
+        state.apps[serial]
+            .iter()
+            .find(|a| a.package == package)
+            .unwrap()
+            .icon
+            .clone()
+    }
+
+    #[test]
+    fn list_apps_devuelve_la_lista_al_instante_con_el_cache_frio() {
+        con_cache(|_| {
+            let mut state = estado_vacio();
+            let (apps, generacion) = prime_apps(&mut state, "SER1", lista());
+
+            assert_eq!(apps.len(), 2);
+            assert!(apps.iter().all(|a| a.icon.is_empty()), "{apps:?}");
+            assert_eq!(generacion, 1);
+            // La segunda lectura sale del caché de memoria, sin volver a enumerar.
+            assert_eq!(state.apps["SER1"].len(), 2);
+            assert!(state.apps["SER1"].iter().all(|a| a.icon.is_empty()));
+        });
+    }
+
+    #[test]
+    fn list_apps_devuelve_los_iconos_que_ya_haya_en_disco_sin_extraer() {
+        con_cache(|_| {
+            let ruta = soltar_png("SER1", "org.uno");
+            let mut state = estado_vacio();
+            let (apps, _) = prime_apps(&mut state, "SER1", lista());
+
+            let uno = apps.iter().find(|a| a.package == "org.uno").unwrap();
+            let dos = apps.iter().find(|a| a.package == "org.dos").unwrap();
+            assert_eq!(uno.icon, ruta);
+            assert!(dos.icon.is_empty());
+            assert_eq!(icono_de(&state, "SER1", "org.uno"), ruta);
+        });
+    }
+
+    #[test]
+    fn al_terminar_la_extraccion_se_emite_y_la_lista_queda_con_el_icono() {
+        con_cache(|_| {
+            let mut state = estado_vacio();
+            let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+            assert!(icono_de(&state, "SER1", "org.uno").is_empty());
+
+            // La extracción de fondo deja el PNG en el caché.
+            let ruta = soltar_png("SER1", "org.uno");
+            let salida = apply_extracted_icons(&mut state, "SER1", generacion);
+
+            assert_eq!(salida, IconRefreshOutcome::Emit);
+            assert_eq!(icono_de(&state, "SER1", "org.uno"), ruta);
+        });
+    }
+
+    #[test]
+    fn el_ultimo_refresh_gana_y_el_trabajo_superado_no_emite() {
+        con_cache(|_| {
+            let mut state = estado_vacio();
+            let (_, primera) = prime_apps(&mut state, "SER1", lista());
+            let (_, segunda) = prime_apps(&mut state, "SER1", lista());
+            assert_eq!((primera, segunda), (1, 2));
+
+            soltar_png("SER1", "org.uno");
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", primera),
+                IconRefreshOutcome::Skip
+            );
+            // El trabajo superado no tocó la lista.
+            assert!(icono_de(&state, "SER1", "org.uno").is_empty());
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", segunda),
+                IconRefreshOutcome::Emit
+            );
+            assert!(!icono_de(&state, "SER1", "org.uno").is_empty());
+        });
+    }
+
+    #[test]
+    fn las_generaciones_de_dos_telefonos_no_se_pisan() {
+        con_cache(|_| {
+            let mut state = estado_vacio();
+            let (_, a) = prime_apps(&mut state, "SER1", lista());
+            let (_, b) = prime_apps(&mut state, "SER2", lista());
+            assert_eq!((a, b), (1, 1));
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", a),
+                IconRefreshOutcome::Emit
+            );
+        });
+    }
+
+    #[test]
+    fn no_emite_si_el_dispositivo_se_desconecto_a_mitad_de_la_extraccion() {
+        con_cache(|_| {
+            let mut state = estado_vacio();
+            let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+
+            // Lo que hace `refresh_devices` al ver que el teléfono se fue.
+            state.apps.remove("SER1");
+            soltar_png("SER1", "org.uno");
+
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", generacion),
+                IconRefreshOutcome::Skip
+            );
+            assert!(!state.apps.contains_key("SER1"));
+        });
+    }
+}
+
 /// Los métodos sin UI que los consuma niegan antes de tocar el estado ni el bus:
 /// que ninguno se reabra sin una política es lo que fijan estas pruebas.
 #[cfg(test)]
