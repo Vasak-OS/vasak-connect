@@ -805,6 +805,70 @@ mod tests {
     }
 
     #[test]
+    fn el_request_id_del_pedido_de_segunda_pantalla_sobrevive_al_viaje() {
+        let msg = Message::ScreencastRequest(ScreencastRequest {
+            request_id: "req-xyz".into(),
+            width: 1,
+            height: 1,
+            refresh_mhz: 60_000,
+            density: 160,
+        });
+        assert_eq!(json(&msg)["request_id"], "req-xyz");
+        match decode(&encode(&msg)).unwrap() {
+            Message::ScreencastRequest(request) => assert_eq!(request.request_id, "req-xyz"),
+            otro => panic!("se esperaba un ScreencastRequest, llegó {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn el_ofrecimiento_con_request_id_lo_serializa_y_sobrevive_al_viaje() {
+        let msg = Message::ScreencastOffer {
+            id: "s1".into(),
+            payload_port: 40123,
+            codec: ScreencastCodec::Mjpeg,
+            request_id: Some("req-xyz".into()),
+        };
+        assert_eq!(json(&msg)["request_id"], "req-xyz");
+        assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+    }
+
+    #[test]
+    fn el_ofrecimiento_sin_request_id_lo_omite_del_json_y_vuelve_como_none() {
+        let msg = Message::ScreencastOffer {
+            id: "s1".into(),
+            payload_port: 40123,
+            codec: ScreencastCodec::H264,
+            request_id: None,
+        };
+        assert!(json(&msg).get("request_id").is_none());
+        assert_eq!(decode(&encode(&msg)).unwrap(), msg);
+    }
+
+    #[test]
+    fn un_pedido_de_un_telefono_viejo_sin_request_id_decodifica_con_cadena_vacia() {
+        let decoded = decode(
+            br#"{"type":"screencast_request","width":1,"height":1,"refresh_mhz":60000,"density":160}"#,
+        )
+        .expect("un pedido sin request_id no debe fallar");
+        match decoded {
+            Message::ScreencastRequest(request) => assert_eq!(request.request_id, ""),
+            otro => panic!("se esperaba un ScreencastRequest, llegó {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn un_ofrecimiento_de_un_escritorio_viejo_sin_request_id_decodifica_como_none() {
+        let decoded = decode(
+            br#"{"type":"screencast_offer","id":"s1","payload_port":40123,"codec":"mjpeg"}"#,
+        )
+        .expect("una oferta sin request_id no debe fallar");
+        match decoded {
+            Message::ScreencastOffer { request_id, .. } => assert_eq!(request_id, None),
+            otro => panic!("se esperaba un ScreencastOffer, llegó {otro:?}"),
+        }
+    }
+
+    #[test]
     fn el_corte_de_segunda_pantalla_va_en_snake_case_y_sobrevive_al_viaje() {
         let msg = Message::ScreencastStop { id: "s1".into() };
         assert_eq!(

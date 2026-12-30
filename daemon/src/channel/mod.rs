@@ -7350,6 +7350,69 @@ mod tests {
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
     }
 
+    fn offered_request_id(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> Option<String> {
+        loop {
+            if let Outbound::Send(Message::ScreencastOffer { request_id, .. }) =
+                rx.try_recv().expect("se encola la oferta")
+            {
+                break request_id;
+            }
+        }
+    }
+
+    // Ofrece la pantalla con el `request_id` dado y devuelve el que salió en la oferta.
+    async fn offer_with_request_id(request_id: Option<String>) -> Option<String> {
+        let _env = screencast::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "VASAK_CONNECT_SCREENCAST_BIN",
+            fake_helper_script(&dir, "exec sleep 30"),
+        );
+        let (_server, connection) = test_connection().await;
+        let (state, mut rx) = state_with_paired_session(7);
+        state.lock().await.channel.as_mut().unwrap().identity = Arc::new(real_identity());
+        start_bridge(&mut *state.lock().await, 7);
+        let mut helper = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("lanza sleep");
+        let stdout = helper.stdout.take().unwrap();
+
+        offer_and_serve_screencast(
+            &state,
+            &connection,
+            "par",
+            7,
+            "s1",
+            String::new(),
+            request_id,
+            stdout,
+        )
+        .await
+        .expect("la oferta sale");
+        let offered = offered_request_id(&mut rx);
+
+        state.lock().await.second_screen.stop().await;
+        let _ = helper.kill().await;
+        std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+        offered
+    }
+
+    #[tokio::test]
+    async fn la_oferta_de_segunda_pantalla_echa_el_request_id_del_pedido() {
+        assert_eq!(
+            offer_with_request_id(Some("req-xyz".into())).await,
+            Some("req-xyz".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn la_oferta_de_segunda_pantalla_sin_pedido_del_telefono_no_lleva_request_id() {
+        assert_eq!(offer_with_request_id(None).await, None);
+    }
+
     // Un `stop` justo antes de la oferta: el flujo se cortó tras `start()`. La oferta
     // debe fallar sin encolar nada y sin dejar tarea que sirva.
     #[tokio::test]
