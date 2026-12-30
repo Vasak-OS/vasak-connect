@@ -168,20 +168,6 @@ pub(crate) fn parse_pidfd_pid(fdinfo: &str) -> Option<u32> {
         .map(|pid| pid as u32)
 }
 
-/// Si, tras fijar el proceso, la conexión del remitente sigue siendo suya.
-///
-/// Camino de reserva para un bus sin `SO_PEERPIDFD`: después del `pidfd_open` se le
-/// vuelve a preguntar al bus el pid del remitente. El nombre único de una conexión
-/// (`:1.N`) no se reusa, así que si el llamante original murió su nombre queda sin
-/// dueño y la re-consulta falla (`None`) o devuelve otro pid; sólo si vuelve el mismo
-/// pid el proceso fijado era el llamante real y no uno que ya heredó su número en la
-/// ventana previa al `pidfd_open`. Cierra esa ventana «previa»; la ventana «posterior»
-/// (reap entre la lectura del exe y su confirmación) la cierra [`pidfd_still_pins`].
-/// Función pura; la re-consulta al bus (glue) vive en [`resolve`].
-pub(crate) fn sender_still_owner(pinned_pid: u32, requeried_pid: Option<u32>) -> bool {
-    requeried_pid == Some(pinned_pid)
-}
-
 /// Si el `pidfd` sigue fijando el mismo proceso tras leerle el ejecutable.
 ///
 /// El `pidfd` mantiene vivo el `struct pid`, pero **no reserva el número**: cuando el
@@ -497,21 +483,6 @@ mod tests {
         assert_eq!(parse_pidfd_pid("Pid:\t\t88\t\n"), Some(88));
     }
 
-    #[test]
-    fn el_mismo_pid_re_consultado_confirma_al_dueno() {
-        assert!(sender_still_owner(1234, Some(1234)));
-    }
-
-    #[test]
-    fn otro_pid_re_consultado_niega() {
-        assert!(!sender_still_owner(1234, Some(4321)));
-    }
-
-    #[test]
-    fn una_conexion_sin_dueno_niega() {
-        // El llamante murió: su nombre único quedó sin dueño y no hay a quién confiar.
-        assert!(!sender_still_owner(1234, None));
-    }
     #[test]
     fn el_pidfd_que_sigue_fijando_el_mismo_pid_confirma() {
         assert!(pidfd_still_pins(1234, Some(1234)));
