@@ -4266,8 +4266,7 @@ async fn authorize_and_start_screencast(
     // sobre-largo = un par que se excede del token de correlación: en los dos casos va
     // `None` (sin correlación, el teléfono cae a su comportamiento previo), acotando lo
     // que el escritorio retiene y refleja (ver [`SCREENCAST_MAX_REQUEST_ID_LEN`]).
-    let request_id = Some(request.request_id)
-        .filter(|rid| !rid.is_empty() && rid.len() <= SCREENCAST_MAX_REQUEST_ID_LEN);
+    let request_id = correlatable_request_id(request.request_id);
     if let Err(err) = start_second_screen_stream(
         &state,
         &connection,
@@ -4284,6 +4283,12 @@ async fn authorize_and_start_screencast(
     {
         debug!(%device_id, %err, "no se pudo arrancar la segunda pantalla");
     }
+}
+
+/// Decide qué `request_id` del teléfono se echa en la oferta: vacío o más largo que
+/// [`SCREENCAST_MAX_REQUEST_ID_LEN`] no sirve para correlacionar y va `None`.
+fn correlatable_request_id(request_id: String) -> Option<String> {
+    Some(request_id).filter(|rid| !rid.is_empty() && rid.len() <= SCREENCAST_MAX_REQUEST_ID_LEN)
 }
 
 /// Valida la geometría pedida para una segunda pantalla antes de tocar Wayfire o
@@ -7359,6 +7364,17 @@ mod tests {
         );
         let _ = helper.kill().await;
         std::env::remove_var("VASAK_CONNECT_SCREENCAST_BIN");
+    }
+
+    #[test]
+    fn el_request_id_vacio_o_sobre_largo_no_se_correlaciona() {
+        assert_eq!(correlatable_request_id(String::new()), None);
+        let uuid = "123e4567-e89b-12d3-a456-426614174000".to_string();
+        assert_eq!(correlatable_request_id(uuid.clone()), Some(uuid));
+        let at_limit = "a".repeat(SCREENCAST_MAX_REQUEST_ID_LEN);
+        assert_eq!(correlatable_request_id(at_limit.clone()), Some(at_limit));
+        let too_long = "a".repeat(SCREENCAST_MAX_REQUEST_ID_LEN + 1);
+        assert_eq!(correlatable_request_id(too_long), None);
     }
 
     fn offered_request_id(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> Option<String> {
