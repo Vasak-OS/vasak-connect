@@ -142,6 +142,49 @@ pub fn deny(method: &str) -> Result<(), FdoError> {
     )))
 }
 
+/// El pid que un `pidfd` fija, leído del texto de `/proc/self/fdinfo/<fd>`.
+///
+/// El bus entrega —cuando lo soporta (`SO_PEERPIDFD`)— un `pidfd` atado a la
+/// conexión del llamante. El `pidfd` referencia al **proceso** (su `struct pid`), no
+/// al número: señalarlo o esperarlo por el descriptor nunca cae en un extraño aunque
+/// el número se reutilice. Pero el número en sí **se libera cuando el proceso se
+/// cosecha** (reap) aunque se tenga el descriptor, y ahí el `fdinfo` pasa a mostrar
+/// `Pid: -1`. Esa transición a `-1` es justo lo que deja detectar el reciclado
+/// releyendo el `fdinfo` ([`pidfd_still_pins`]); leer el pid de acá, por sí solo, no
+/// cierra la ventana de `/proc/<pid>` por número.
+///
+/// La línea es `Pid:\t<n>`; vale `-1` cuando el proceso ya se cosechó. Un pid
+/// ausente, no numérico o `<= 0` se trata como «no hay a quién fijar» y la resolución
+/// falla cerrado. Se parsea como `i32` (el tipo de `pid_t`): un valor fuera de rango
+/// —incluido el `-1` del reap— no pasa el `> 0`. Función pura sobre el texto del
+/// `fdinfo` —la parte verificable de leer el `pidfd`—; la lectura del archivo (glue)
+/// vive en [`resolve`].
+pub(crate) fn parse_pidfd_pid(fdinfo: &str) -> Option<u32> {
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .and_then(|rest| rest.trim().parse::<i32>().ok())
+        .filter(|pid| *pid > 0)
+        .map(|pid| pid as u32)
+}
+
+/// Si el `pidfd` sigue fijando el mismo proceso tras leerle el ejecutable.
+///
+/// El `pidfd` mantiene vivo el `struct pid`, pero **no reserva el número**: cuando el
+/// proceso se cosecha, el kernel libera el número (y el `fdinfo` del `pidfd` pasa a
+/// `Pid: -1`) aunque se tenga el descriptor. Entre leer el pid del `fdinfo` y leer
+/// `/proc/<pid>/exe` queda una ventana: si el proceso saliera, se cosechara y el
+/// número lo tomara un binario autorizado justo ahí, se leería el ejecutable
+/// equivocado. Releyendo el `fdinfo` del **mismo** `pidfd` después y exigiendo que
+/// siga mostrando el mismo pid (no `-1`) se cierra: vivo → leo → sigue vivo ⟹ no hubo
+/// reap —ni, por lo tanto, reciclado del número— entre medio. Mismo criterio que el
+/// cruce `(pid, start_time)` de `vasak-permissions` (`identity.rs`, `capture_subject`),
+/// que tampoco confía en el `pidfd` para fijar el número. Función pura; las lecturas
+/// del `fdinfo` (glue) viven en [`resolve`].
+pub(crate) fn pidfd_still_pins(pinned_pid: u32, rechecked_pid: Option<u32>) -> bool {
+    rechecked_pid == Some(pinned_pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +431,80 @@ mod tests {
             }
             otro => panic!("un fallo de resolución debía dar AccessDenied, dio {otro:?}"),
         }
+    }
+
+    const FDINFO_REAL: &str =
+        "pos:\t0\nflags:\t02000000\nmnt_id:\t15\nino:\t1051\nPid:\t4242\nNSpid:\t4242\t7\n";
+
+    #[test]
+    fn el_pid_se_lee_de_la_linea_pid_del_fdinfo() {
+        assert_eq!(parse_pidfd_pid("Pid:\t1234\n"), Some(1234));
+        assert_eq!(parse_pidfd_pid("Pid:\t1234"), Some(1234));
+    }
+
+    #[test]
+    fn el_pid_sale_del_campo_correcto_en_un_fdinfo_realista() {
+        assert_eq!(parse_pidfd_pid(FDINFO_REAL), Some(4242));
+    }
+
+    #[test]
+    fn nspid_no_se_confunde_con_pid() {
+        // Sin línea `Pid:` el `NSpid:` no debe servir de reemplazo.
+        assert_eq!(parse_pidfd_pid("flags:\t02000000\nNSpid:\t4242\t7\n"), None);
+        // Y con `NSpid:` antes de `Pid:` gana el valor de `Pid:`.
+        assert_eq!(parse_pidfd_pid("NSpid:\t9\t1\nPid:\t55\n"), Some(55));
+    }
+
+    #[test]
+    fn un_proceso_ya_salido_no_da_pid() {
+        assert_eq!(parse_pidfd_pid("Pid:\t-1\nNSpid:\t-1\n"), None);
+    }
+
+    #[test]
+    fn el_pid_cero_se_descarta() {
+        assert_eq!(parse_pidfd_pid("Pid:\t0\n"), None);
+    }
+
+    #[test]
+    fn un_fdinfo_sin_pid_o_basura_no_da_pid() {
+        assert_eq!(parse_pidfd_pid(""), None);
+        assert_eq!(parse_pidfd_pid("pos:\t0\nflags:\t02000000\n"), None);
+        assert_eq!(parse_pidfd_pid("Pid:\n"), None);
+        assert_eq!(parse_pidfd_pid("Pid:\tabc\n"), None);
+        assert_eq!(parse_pidfd_pid("Pid:\t12x\n"), None);
+        assert_eq!(parse_pidfd_pid("basura sin formato"), None);
+        // Fuera de rango de u32 / i64: no debe desbordar ni entrar en pánico.
+        assert_eq!(parse_pidfd_pid("Pid:\t99999999999999999999\n"), None);
+    }
+
+    #[test]
+    fn el_pid_tolera_espacios_y_tabs_alrededor() {
+        assert_eq!(parse_pidfd_pid("Pid:   77  \n"), Some(77));
+        assert_eq!(parse_pidfd_pid("Pid:\t\t88\t\n"), Some(88));
+    }
+
+    #[test]
+    fn el_pidfd_que_sigue_fijando_el_mismo_pid_confirma() {
+        assert!(pidfd_still_pins(1234, Some(1234)));
+    }
+
+    #[test]
+    fn un_pidfd_cosechado_niega() {
+        // El fdinfo pasó a `Pid: -1`: el proceso se cosechó, su número pudo reciclarse.
+        assert!(!pidfd_still_pins(1234, None));
+    }
+
+    #[test]
+    fn un_pidfd_que_fija_otro_pid_niega() {
+        assert!(!pidfd_still_pins(1234, Some(4321)));
+    }
+
+    #[test]
+    fn la_relectura_del_fdinfo_detecta_la_cosecha_y_confirma_al_vivo() {
+        assert!(!pidfd_still_pins(
+            1234,
+            parse_pidfd_pid("Pid:\t-1\nNSpid:\t-1\n")
+        ));
+        assert!(pidfd_still_pins(1234, parse_pidfd_pid("Pid:\t1234\n")));
     }
 }
