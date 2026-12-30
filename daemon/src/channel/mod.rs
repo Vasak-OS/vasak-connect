@@ -4252,6 +4252,11 @@ async fn authorize_and_start_screencast(
         debug!(%device_id, "segunda pantalla: permiso denegado/no consultable o par ya no pareado: no se arranca");
         return;
     }
+    // El teléfono generó un `request_id` para ESTE pedido: se lo pasamos al arranque
+    // para echarlo en la oferta y que el teléfono la case con su pedido
+    // (connect-mobile#20). Vacío = un teléfono de una versión anterior que no lo manda:
+    // `None`, sin correlación (el teléfono cae a su comportamiento previo).
+    let request_id = Some(request.request_id).filter(|rid| !rid.is_empty());
     if let Err(err) = start_second_screen_stream(
         &state,
         &connection,
@@ -4262,6 +4267,7 @@ async fn authorize_and_start_screencast(
         request.refresh_mhz,
         request.density,
         fingerprint,
+        request_id,
     )
     .await
     {
@@ -4336,6 +4342,10 @@ async fn start_second_screen_stream(
     refresh_mhz: u32,
     density: u32,
     expected_fingerprint: String,
+    // El `request_id` del `ScreencastRequest` del teléfono, que se echa en el
+    // `ScreencastOffer` para la correlación (connect-mobile#20). `None` por la vía de
+    // D-Bus (el panel del escritorio): no hay pedido del teléfono que casar.
+    request_id: Option<String>,
 ) -> Result<(), String> {
     // 0) Acotar la geometría que llegó de afuera ANTES de tocar Wayfire o lanzar el
     //    helper: sin esto, un pedido con dimensiones absurdas haría que el compositor
@@ -4402,6 +4412,7 @@ async fn start_second_screen_stream(
         session_id,
         &id,
         expected_fingerprint,
+        request_id,
         stdout,
     )
     .await
@@ -4523,6 +4534,9 @@ async fn offer_and_serve_screencast(
     session_id: u64,
     id: &str,
     expected_fingerprint: String,
+    // El `request_id` del pedido del teléfono, para echarlo en el `ScreencastOffer`;
+    // `None` si la pantalla la inició el panel del escritorio (no hay pedido que casar).
+    request_id: Option<String>,
     stdout: ChildStdout,
 ) -> Result<(), String> {
     // Identidad del canal para el TLS del puerto de video (mismo config de servidor
@@ -4577,6 +4591,10 @@ async fn offer_and_serve_screencast(
                 id: id.to_string(),
                 payload_port: port,
                 codec: ScreencastCodec::Mjpeg,
+                // Se echa de vuelta el `request_id` del pedido del teléfono (si lo
+                // hubo) para que case la oferta con SU pedido (connect-mobile#20); es
+                // `None` cuando la pantalla la inició el panel del escritorio.
+                request_id,
             }))
             .is_err()
         {
@@ -4866,6 +4884,8 @@ pub async fn request_second_screen(
         refresh_mhz,
         density,
         fingerprint,
+        // Vía del panel del escritorio: no hay pedido del teléfono que correlacionar.
+        None,
     )
     .await
 }
@@ -7177,9 +7197,17 @@ mod tests {
             .spawn()
             .expect("lanza sleep");
         let stdout = helper.stdout.take().unwrap();
-        let result =
-            offer_and_serve_screencast(state, connection, "par", 7, id, String::new(), stdout)
-                .await;
+        let result = offer_and_serve_screencast(
+            state,
+            connection,
+            "par",
+            7,
+            id,
+            String::new(),
+            None,
+            stdout,
+        )
+        .await;
         let _ = helper.kill().await;
         result
     }
@@ -7294,9 +7322,18 @@ mod tests {
             .expect("lanza sleep");
         let stdout = helper.stdout.take().unwrap();
 
-        offer_and_serve_screencast(&state, &connection, "par", 7, "s1", String::new(), stdout)
-            .await
-            .expect("la oferta sale");
+        offer_and_serve_screencast(
+            &state,
+            &connection,
+            "par",
+            7,
+            "s1",
+            String::new(),
+            None,
+            stdout,
+        )
+        .await
+        .expect("la oferta sale");
         let port = offered_port(&mut rx);
         assert!(
             TcpListener::bind(("0.0.0.0", port)).await.is_err(),
@@ -7401,6 +7438,7 @@ mod tests {
             60_000,
             1,
             String::new(),
+            None,
         )
         .await
         .unwrap_err();
