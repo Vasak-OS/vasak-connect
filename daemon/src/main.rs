@@ -213,6 +213,14 @@ impl ConnectService {
             prime_apps(&mut state, serial, apps)
         };
 
+        // El teléfono se desconectó mientras adb enumeraba (el candado estaba
+        // suelto): devolvemos la lista que alcanzamos a sacar, pero sin cachearla
+        // ni lanzar la extracción. No hay a quién avisarle, y `prime_apps` no
+        // resembró su entrada en `state.apps`.
+        let Some(generation) = generation else {
+            return Ok(apps);
+        };
+
         // La extracción corre en segundo plano: empuja el extractor al teléfono,
         // baja los PNG y, al terminar, vuelca los íconos nuevos sobre el caché y
         // avisa al menú. Best-effort de verdad — si falla (adb caído, el teléfono
@@ -896,12 +904,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Reconciles what adb sees with what the service believes, and announces the
-/// difference.
-///
-/// Everything funnels through here — udev events, the periodic sweep, the
-/// initial scan — so there is one place where a device is considered to have
-/// arrived or left, instead of three that can disagree.
 /// Qué hacer con una extracción de íconos que terminó, ya decidido sin tocar el
 /// teléfono.
 #[derive(Debug, PartialEq, Eq)]
@@ -919,17 +921,29 @@ enum IconRefreshOutcome {
 /// Rellena los íconos con lo que ya haya en el caché en disco (vacío la primera
 /// vez), guarda la lista en `state.apps` para que las siguientes llamadas
 /// contesten al instante, y le asigna a esta corrida el próximo número de
-/// extracción del serial. Devuelve la lista para devolverla ya y el número para
-/// el trabajo de fondo. No toca adb ni el teléfono.
-fn prime_apps(state: &mut State, serial: &str, mut apps: Vec<App>) -> (Vec<App>, u64) {
+/// extracción del serial. Devuelve la lista —siempre, con sus íconos de disco—
+/// para devolverla ya, y el número de corrida para el trabajo de fondo.
+///
+/// Devuelve `None` como número —sin cachear ni numerar— si el dispositivo ya no
+/// está en `state.devices`: el candado estuvo suelto mientras adb enumeraba, y
+/// `refresh_devices` pudo sacar el teléfono en esa ventana. Resembrar su entrada
+/// en `state.apps` lo resucitaría justo después de que la limpieza la borró, y
+/// eso autorizaría una `AppsUpdated` de un teléfono que ya no está (el chequeo de
+/// presencia de [`apply_extracted_icons`] mira `state.apps`, que acá quedaría
+/// repoblada). `state.devices` es la única fuente de verdad de la presencia. No
+/// toca adb ni el teléfono.
+fn prime_apps(state: &mut State, serial: &str, mut apps: Vec<App>) -> (Vec<App>, Option<u64>) {
     icons::fill(&mut apps, &icons::cache_dir(serial));
+    if !state.devices.contains_key(serial) {
+        return (apps, None);
+    }
     state.apps.insert(serial.to_string(), apps.clone());
     let generation = state
         .icon_gen
         .entry(serial.to_string())
         .and_modify(|gen| *gen += 1)
         .or_insert(1);
-    (apps, *generation)
+    (apps, Some(*generation))
 }
 
 /// Vuelca sobre el caché los íconos recién extraídos y decide si emitir la señal.
@@ -951,6 +965,12 @@ fn apply_extracted_icons(state: &mut State, serial: &str, generation: u64) -> Ic
     IconRefreshOutcome::Emit
 }
 
+/// Reconciles what adb sees with what the service believes, and announces the
+/// difference.
+///
+/// Everything funnels through here — udev events, the periodic sweep, the
+/// initial scan — so there is one place where a device is considered to have
+/// arrived or left, instead of three that can disagree.
 async fn refresh_devices(
     state: &Arc<Mutex<State>>,
     emitter: &SignalEmitter<'_>,
@@ -1295,6 +1315,23 @@ mod icon_refresh_tests {
         }
     }
 
+    /// Registra un teléfono presente en `state.devices`, que es la fuente de
+    /// verdad de la presencia que mira `prime_apps`.
+    fn con_device(mut state: State, serial: &str) -> State {
+        state.devices.insert(
+            serial.to_string(),
+            Device {
+                serial: serial.to_string(),
+                model: "modelo".to_string(),
+                transport: vasak_connect_protocol::Transport::Usb,
+                state: DeviceState::Ready,
+                trusted: true,
+                address: String::new(),
+            },
+        );
+        state
+    }
+
     fn app(package: &str) -> App {
         App {
             package: package.to_string(),
@@ -1351,12 +1388,12 @@ mod icon_refresh_tests {
     #[test]
     fn list_apps_devuelve_la_lista_al_instante_con_el_cache_frio() {
         con_cache(|_| {
-            let mut state = estado_vacio();
+            let mut state = con_device(estado_vacio(), "SER1");
             let (apps, generacion) = prime_apps(&mut state, "SER1", lista());
 
             assert_eq!(apps.len(), 2);
             assert!(apps.iter().all(|a| a.icon.is_empty()), "{apps:?}");
-            assert_eq!(generacion, 1);
+            assert_eq!(generacion, Some(1));
             // La segunda lectura sale del caché de memoria, sin volver a enumerar.
             assert_eq!(state.apps["SER1"].len(), 2);
             assert!(state.apps["SER1"].iter().all(|a| a.icon.is_empty()));
@@ -1367,7 +1404,7 @@ mod icon_refresh_tests {
     fn list_apps_devuelve_los_iconos_que_ya_haya_en_disco_sin_extraer() {
         con_cache(|_| {
             let ruta = soltar_png("SER1", "org.uno");
-            let mut state = estado_vacio();
+            let mut state = con_device(estado_vacio(), "SER1");
             let (apps, _) = prime_apps(&mut state, "SER1", lista());
 
             let uno = apps.iter().find(|a| a.package == "org.uno").unwrap();
@@ -1381,8 +1418,9 @@ mod icon_refresh_tests {
     #[test]
     fn al_terminar_la_extraccion_se_emite_y_la_lista_queda_con_el_icono() {
         con_cache(|_| {
-            let mut state = estado_vacio();
+            let mut state = con_device(estado_vacio(), "SER1");
             let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+            let generacion = generacion.unwrap();
             assert!(icono_de(&state, "SER1", "org.uno").is_empty());
 
             // La extracción de fondo deja el PNG en el caché.
@@ -1397,20 +1435,20 @@ mod icon_refresh_tests {
     #[test]
     fn el_ultimo_refresh_gana_y_el_trabajo_superado_no_emite() {
         con_cache(|_| {
-            let mut state = estado_vacio();
+            let mut state = con_device(estado_vacio(), "SER1");
             let (_, primera) = prime_apps(&mut state, "SER1", lista());
             let (_, segunda) = prime_apps(&mut state, "SER1", lista());
-            assert_eq!((primera, segunda), (1, 2));
+            assert_eq!((primera, segunda), (Some(1), Some(2)));
 
             soltar_png("SER1", "org.uno");
             assert_eq!(
-                apply_extracted_icons(&mut state, "SER1", primera),
+                apply_extracted_icons(&mut state, "SER1", primera.unwrap()),
                 IconRefreshOutcome::Skip
             );
             // El trabajo superado no tocó la lista.
             assert!(icono_de(&state, "SER1", "org.uno").is_empty());
             assert_eq!(
-                apply_extracted_icons(&mut state, "SER1", segunda),
+                apply_extracted_icons(&mut state, "SER1", segunda.unwrap()),
                 IconRefreshOutcome::Emit
             );
             assert!(!icono_de(&state, "SER1", "org.uno").is_empty());
@@ -1420,12 +1458,12 @@ mod icon_refresh_tests {
     #[test]
     fn las_generaciones_de_dos_telefonos_no_se_pisan() {
         con_cache(|_| {
-            let mut state = estado_vacio();
+            let mut state = con_device(con_device(estado_vacio(), "SER1"), "SER2");
             let (_, a) = prime_apps(&mut state, "SER1", lista());
             let (_, b) = prime_apps(&mut state, "SER2", lista());
-            assert_eq!((a, b), (1, 1));
+            assert_eq!((a, b), (Some(1), Some(1)));
             assert_eq!(
-                apply_extracted_icons(&mut state, "SER1", a),
+                apply_extracted_icons(&mut state, "SER1", a.unwrap()),
                 IconRefreshOutcome::Emit
             );
         });
@@ -1434,13 +1472,46 @@ mod icon_refresh_tests {
     #[test]
     fn no_emite_si_el_dispositivo_se_desconecto_a_mitad_de_la_extraccion() {
         con_cache(|_| {
-            let mut state = estado_vacio();
+            let mut state = con_device(estado_vacio(), "SER1");
             let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+            let generacion = generacion.unwrap();
 
             // Lo que hace `refresh_devices` al ver que el teléfono se fue.
             state.apps.remove("SER1");
             soltar_png("SER1", "org.uno");
 
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", generacion),
+                IconRefreshOutcome::Skip
+            );
+            assert!(!state.apps.contains_key("SER1"));
+        });
+    }
+
+    #[test]
+    fn un_telefono_que_se_fue_durante_la_enumeracion_no_se_resucita() {
+        con_cache(|_| {
+            let mut state = con_device(estado_vacio(), "SER1");
+            let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+            let generacion = generacion.unwrap();
+            assert!(state.apps.contains_key("SER1"));
+
+            // `refresh_devices` ve que el teléfono se fue y limpia su rastro,
+            // mientras otra enumeración de adb seguía en vuelo sin el candado.
+            state.devices.remove("SER1");
+            state.apps.remove("SER1");
+            let gen_antes = state.icon_gen.clone();
+
+            let (apps, tardia) = prime_apps(&mut state, "SER1", lista());
+
+            // Sigue devolviendo la lista, pero sin numerar ni cachear.
+            assert_eq!(apps.len(), 2);
+            assert_eq!(tardia, None);
+            assert!(!state.apps.contains_key("SER1"), "se resucitó state.apps");
+            assert_eq!(state.icon_gen, gen_antes, "se tocó icon_gen");
+
+            // Y la extracción en vuelo no emite una señal de un teléfono ausente.
+            soltar_png("SER1", "org.uno");
             assert_eq!(
                 apply_extracted_icons(&mut state, "SER1", generacion),
                 IconRefreshOutcome::Skip
