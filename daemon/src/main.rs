@@ -85,6 +85,14 @@ struct State {
     /// Cached per device. Listing takes seconds, and the menu is opened far
     /// more often than apps are installed.
     apps: HashMap<String, Vec<App>>,
+    /// El número de la última extracción de íconos lanzada por serial.
+    ///
+    /// La extracción corre en segundo plano y puede tardar hasta su techo, así
+    /// que dos `list_apps(refresh)` solapados dejan dos tareas vivas. Cada una se
+    /// lleva un número al nacer; al terminar, sólo la que sigue siendo la última
+    /// (su número coincide con éste) actualiza el caché y emite la señal. Las
+    /// superadas se callan, para que el menú no reciba señales rancias.
+    icon_gen: HashMap<String, u64>,
     /// Cached like the app list, and for the same reason: enumerating sensor
     /// modes takes seconds. Camera hardware does not change while a phone is
     /// plugged in, so this only needs dropping when the device leaves.
@@ -145,7 +153,19 @@ impl ConnectService {
     /// Answers from cache when it can. `refresh` forces a re-read, which is
     /// what the menu should do after the person installs something on the
     /// phone — there is no signal for that.
-    async fn list_apps(&self, serial: &str, refresh: bool) -> Result<Vec<App>, FdoError> {
+    ///
+    /// Los íconos son un extra best-effort y **nunca** bloquean esta llamada:
+    /// devuelve la lista enumerada ya, con los íconos que haya en el caché en
+    /// disco, y lanza la extracción en segundo plano. Cuando termina, actualiza
+    /// el caché y emite [`ConnectService::apps_updated`] para que el menú abierto
+    /// repinte releyendo `list_apps`. Antes esperaba a la extracción y, con caché
+    /// frío, un teléfono trabado colgaba la primera apertura hasta su techo.
+    async fn list_apps(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        serial: &str,
+        refresh: bool,
+    ) -> Result<Vec<App>, FdoError> {
         {
             let state = self.state.lock().await;
             let device = state.device(serial)?;
@@ -174,7 +194,7 @@ impl ConnectService {
             .await
             .map_err(|err| FdoError::Failed(err.to_string()))?;
 
-        let mut apps: Vec<App> = listed
+        let apps: Vec<App> = listed
             .into_iter()
             .map(|(package, label, system)| App {
                 package,
@@ -184,17 +204,48 @@ impl ConnectService {
             })
             .collect();
 
-        // Los íconos son un extra: si la extracción falla —adb caído, el
-        // teléfono se desenchufó a mitad— el menú igual se arma con el ícono de
-        // tema o la inicial, así que el error no se propaga, sólo se anota.
+        // La lista ya enumerada se cachea y se devuelve de inmediato, con los
+        // íconos que haya en disco; la extracción no la retiene. `prime_apps`
+        // además se lleva el número de esta corrida para el trabajo de fondo.
         let packages: Vec<String> = apps.iter().map(|app| app.package.clone()).collect();
-        if let Err(err) = icon_extract::extract_icons(serial, &packages).await {
-            warn!(%serial, %err, "no se pudieron extraer los íconos de las apps");
-        }
-        icons::fill(&mut apps, &icons::cache_dir(serial));
+        let (apps, generation) = {
+            let mut state = self.state.lock().await;
+            prime_apps(&mut state, serial, apps)
+        };
 
-        let mut state = self.state.lock().await;
-        state.apps.insert(serial.to_string(), apps.clone());
+        // El teléfono se desconectó mientras adb enumeraba (el candado estaba
+        // suelto): devolvemos la lista que alcanzamos a sacar, pero sin cachearla
+        // ni lanzar la extracción. No hay a quién avisarle, y `prime_apps` no
+        // resembró su entrada en `state.apps`.
+        let Some(generation) = generation else {
+            return Ok(apps);
+        };
+
+        // La extracción corre en segundo plano: empuja el extractor al teléfono,
+        // baja los PNG y, al terminar, vuelca los íconos nuevos sobre el caché y
+        // avisa al menú. Best-effort de verdad — si falla (adb caído, el teléfono
+        // se desenchufó) el menú ya se armó con el ícono de tema o la inicial, y
+        // el error sólo se anota. El candado de `State` nunca cruza la extracción.
+        let state = self.state.clone();
+        let connection = connection.clone();
+        let serial = serial.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = icon_extract::extract_icons(&serial, &packages).await {
+                warn!(%serial, %err, "no se pudieron extraer los íconos de las apps");
+            }
+
+            let outcome = {
+                let mut state = state.lock().await;
+                apply_extracted_icons(&mut state, &serial, generation)
+            };
+
+            if matches!(outcome, IconRefreshOutcome::Emit) {
+                if let Ok(emitter) = SignalEmitter::new(&connection, SERVICE_PATH) {
+                    let _ = ConnectService::apps_updated(&emitter, &serial).await;
+                }
+            }
+        });
+
         Ok(apps)
     }
 
@@ -730,6 +781,17 @@ impl ConnectService {
         package: &str,
     ) -> zbus::Result<()>;
 
+    /// Los íconos de las apps de un dispositivo terminaron de extraerse y el
+    /// caché quedó actualizado.
+    ///
+    /// `list_apps` devuelve de inmediato con los íconos que haya en disco y lanza
+    /// la extracción en segundo plano; esta señal avisa cuando terminó, para que
+    /// el menú abierto repinte releyendo [`ConnectService::list_apps`] (que ahora
+    /// contesta al instante desde el caché). La primera apertura con caché frío
+    /// muestra iniciales y, un instante después, los íconos reales.
+    #[zbus(signal)]
+    async fn apps_updated(emitter: &SignalEmitter<'_>, serial: &str) -> zbus::Result<()>;
+
     /// The bridge started, stopped, or died on its own.
     ///
     /// The last case is why this is a signal and not just a return value: the
@@ -842,6 +904,67 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Qué hacer con una extracción de íconos que terminó, ya decidido sin tocar el
+/// teléfono.
+#[derive(Debug, PartialEq, Eq)]
+enum IconRefreshOutcome {
+    /// Emitir `AppsUpdated(serial)`: este trabajo es el último y el dispositivo
+    /// sigue conectado.
+    Emit,
+    /// Callarse: lo superó un `list_apps(refresh)` más nuevo, o el dispositivo se
+    /// fue a mitad de la extracción.
+    Skip,
+}
+
+/// Cachea la lista recién enumerada y prepara la extracción en segundo plano.
+///
+/// Rellena los íconos con lo que ya haya en el caché en disco (vacío la primera
+/// vez), guarda la lista en `state.apps` para que las siguientes llamadas
+/// contesten al instante, y le asigna a esta corrida el próximo número de
+/// extracción del serial. Devuelve la lista —siempre, con sus íconos de disco—
+/// para devolverla ya, y el número de corrida para el trabajo de fondo.
+///
+/// Devuelve `None` como número —sin cachear ni numerar— si el dispositivo ya no
+/// está en `state.devices`: el candado estuvo suelto mientras adb enumeraba, y
+/// `refresh_devices` pudo sacar el teléfono en esa ventana. Resembrar su entrada
+/// en `state.apps` lo resucitaría justo después de que la limpieza la borró, y
+/// eso autorizaría una `AppsUpdated` de un teléfono que ya no está (el chequeo de
+/// presencia de [`apply_extracted_icons`] mira `state.apps`, que acá quedaría
+/// repoblada). `state.devices` es la única fuente de verdad de la presencia. No
+/// toca adb ni el teléfono.
+fn prime_apps(state: &mut State, serial: &str, mut apps: Vec<App>) -> (Vec<App>, Option<u64>) {
+    icons::fill(&mut apps, &icons::cache_dir(serial));
+    if !state.devices.contains_key(serial) {
+        return (apps, None);
+    }
+    state.apps.insert(serial.to_string(), apps.clone());
+    let generation = state
+        .icon_gen
+        .entry(serial.to_string())
+        .and_modify(|gen| *gen += 1)
+        .or_insert(1);
+    (apps, Some(*generation))
+}
+
+/// Vuelca sobre el caché los íconos recién extraídos y decide si emitir la señal.
+///
+/// Corre al terminar la extracción, con el candado tomado y sin tocar el
+/// teléfono: relee los PNG del caché en disco sobre la lista ya cacheada. Se
+/// calla —y no emite— si un `list_apps(refresh)` más nuevo tomó el relevo (su
+/// número ya no coincide) o si el dispositivo se desconectó a mitad
+/// (`refresh_devices` sacó su entrada de `state.apps`): emitir ahí mandaría al
+/// menú a releer una lista rancia o de un teléfono que ya no está.
+fn apply_extracted_icons(state: &mut State, serial: &str, generation: u64) -> IconRefreshOutcome {
+    if state.icon_gen.get(serial).copied() != Some(generation) {
+        return IconRefreshOutcome::Skip;
+    }
+    let Some(apps) = state.apps.get_mut(serial) else {
+        return IconRefreshOutcome::Skip;
+    };
+    icons::fill(apps, &icons::cache_dir(serial));
+    IconRefreshOutcome::Emit
+}
+
 /// Reconciles what adb sees with what the service believes, and announces the
 /// difference.
 ///
@@ -921,6 +1044,12 @@ async fn refresh_devices(
 
         // The app list belongs to a device that is no longer here; keeping it
         // would show a menu for a phone that is gone.
+        //
+        // `icon_gen` se deja a propósito: es monótono y, al sacar la entrada de
+        // `apps`, una extracción en vuelo de este teléfono ya corta en
+        // `apply_extracted_icons` (no encuentra su lista). Borrar el número
+        // dejaría que un reenchufe lo reiniciara en 1 y una tarea vieja volviera
+        // a coincidir con una nueva — justo la señal rancia que evita.
         for serial in &gone {
             state.apps.remove(serial);
             state.cameras.remove(serial);
@@ -998,6 +1127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(State {
         devices: HashMap::new(),
         apps: HashMap::new(),
+        icon_gen: HashMap::new(),
         cameras: HashMap::new(),
         windows: WindowManager::default(),
         webcam: WebcamBridge::default(),
@@ -1162,6 +1292,235 @@ mod tests {
     }
 }
 
+/// `list_apps` contesta sin esperar la extracción de íconos, y la señal
+/// `AppsUpdated` sólo sale si el trabajo de fondo sigue siendo el último y el
+/// dispositivo sigue conectado. Todo se prueba sobre las dos funciones puras,
+/// sin adb, sin teléfono y sin bus.
+#[cfg(test)]
+mod icon_refresh_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn estado_vacio() -> State {
+        State {
+            devices: HashMap::new(),
+            apps: HashMap::new(),
+            icon_gen: HashMap::new(),
+            cameras: HashMap::new(),
+            windows: Default::default(),
+            webcam: Default::default(),
+            second_screen: Default::default(),
+            registry: Default::default(),
+            channel: None,
+        }
+    }
+
+    /// Registra un teléfono presente en `state.devices`, que es la fuente de
+    /// verdad de la presencia que mira `prime_apps`.
+    fn con_device(mut state: State, serial: &str) -> State {
+        state.devices.insert(
+            serial.to_string(),
+            Device {
+                serial: serial.to_string(),
+                model: "modelo".to_string(),
+                transport: vasak_connect_protocol::Transport::Usb,
+                state: DeviceState::Ready,
+                trusted: true,
+                address: String::new(),
+            },
+        );
+        state
+    }
+
+    fn app(package: &str) -> App {
+        App {
+            package: package.to_string(),
+            label: package.to_string(),
+            system: false,
+            icon: String::new(),
+        }
+    }
+
+    fn lista() -> Vec<App> {
+        vec![app("org.uno"), app("org.dos")]
+    }
+
+    /// Corre `cuerpo` con `XDG_CACHE_HOME` apuntando a un directorio temporal,
+    /// tomando el mismo candado que las pruebas de `icons.rs` (la variable es
+    /// global al proceso) y restaurándola aunque `cuerpo` entre en pánico.
+    fn con_cache<T>(cuerpo: impl FnOnce(&Path) -> T) -> T {
+        let _guarda = icons::tests::ENTORNO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previo = std::env::var_os("XDG_CACHE_HOME");
+        let base = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", base.path());
+        let resultado =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cuerpo(base.path())));
+        match previo {
+            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        match resultado {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    /// Deja un PNG en el caché del serial, como lo haría la extracción.
+    fn soltar_png(serial: &str, package: &str) -> String {
+        let dir = icons::cache_dir(serial);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ruta = dir.join(icons::file_name(package));
+        std::fs::write(&ruta, b"png").unwrap();
+        ruta.to_string_lossy().into_owned()
+    }
+
+    fn icono_de(state: &State, serial: &str, package: &str) -> String {
+        state.apps[serial]
+            .iter()
+            .find(|a| a.package == package)
+            .unwrap()
+            .icon
+            .clone()
+    }
+
+    #[test]
+    fn list_apps_devuelve_la_lista_al_instante_con_el_cache_frio() {
+        con_cache(|_| {
+            let mut state = con_device(estado_vacio(), "SER1");
+            let (apps, generacion) = prime_apps(&mut state, "SER1", lista());
+
+            assert_eq!(apps.len(), 2);
+            assert!(apps.iter().all(|a| a.icon.is_empty()), "{apps:?}");
+            assert_eq!(generacion, Some(1));
+            // La segunda lectura sale del caché de memoria, sin volver a enumerar.
+            assert_eq!(state.apps["SER1"].len(), 2);
+            assert!(state.apps["SER1"].iter().all(|a| a.icon.is_empty()));
+        });
+    }
+
+    #[test]
+    fn list_apps_devuelve_los_iconos_que_ya_haya_en_disco_sin_extraer() {
+        con_cache(|_| {
+            let ruta = soltar_png("SER1", "org.uno");
+            let mut state = con_device(estado_vacio(), "SER1");
+            let (apps, _) = prime_apps(&mut state, "SER1", lista());
+
+            let uno = apps.iter().find(|a| a.package == "org.uno").unwrap();
+            let dos = apps.iter().find(|a| a.package == "org.dos").unwrap();
+            assert_eq!(uno.icon, ruta);
+            assert!(dos.icon.is_empty());
+            assert_eq!(icono_de(&state, "SER1", "org.uno"), ruta);
+        });
+    }
+
+    #[test]
+    fn al_terminar_la_extraccion_se_emite_y_la_lista_queda_con_el_icono() {
+        con_cache(|_| {
+            let mut state = con_device(estado_vacio(), "SER1");
+            let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+            let generacion = generacion.unwrap();
+            assert!(icono_de(&state, "SER1", "org.uno").is_empty());
+
+            // La extracción de fondo deja el PNG en el caché.
+            let ruta = soltar_png("SER1", "org.uno");
+            let salida = apply_extracted_icons(&mut state, "SER1", generacion);
+
+            assert_eq!(salida, IconRefreshOutcome::Emit);
+            assert_eq!(icono_de(&state, "SER1", "org.uno"), ruta);
+        });
+    }
+
+    #[test]
+    fn el_ultimo_refresh_gana_y_el_trabajo_superado_no_emite() {
+        con_cache(|_| {
+            let mut state = con_device(estado_vacio(), "SER1");
+            let (_, primera) = prime_apps(&mut state, "SER1", lista());
+            let (_, segunda) = prime_apps(&mut state, "SER1", lista());
+            assert_eq!((primera, segunda), (Some(1), Some(2)));
+
+            soltar_png("SER1", "org.uno");
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", primera.unwrap()),
+                IconRefreshOutcome::Skip
+            );
+            // El trabajo superado no tocó la lista.
+            assert!(icono_de(&state, "SER1", "org.uno").is_empty());
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", segunda.unwrap()),
+                IconRefreshOutcome::Emit
+            );
+            assert!(!icono_de(&state, "SER1", "org.uno").is_empty());
+        });
+    }
+
+    #[test]
+    fn las_generaciones_de_dos_telefonos_no_se_pisan() {
+        con_cache(|_| {
+            let mut state = con_device(con_device(estado_vacio(), "SER1"), "SER2");
+            let (_, a) = prime_apps(&mut state, "SER1", lista());
+            let (_, b) = prime_apps(&mut state, "SER2", lista());
+            assert_eq!((a, b), (Some(1), Some(1)));
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", a.unwrap()),
+                IconRefreshOutcome::Emit
+            );
+        });
+    }
+
+    #[test]
+    fn no_emite_si_el_dispositivo_se_desconecto_a_mitad_de_la_extraccion() {
+        con_cache(|_| {
+            let mut state = con_device(estado_vacio(), "SER1");
+            let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+            let generacion = generacion.unwrap();
+
+            // Lo que hace `refresh_devices` al ver que el teléfono se fue.
+            state.apps.remove("SER1");
+            soltar_png("SER1", "org.uno");
+
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", generacion),
+                IconRefreshOutcome::Skip
+            );
+            assert!(!state.apps.contains_key("SER1"));
+        });
+    }
+
+    #[test]
+    fn un_telefono_que_se_fue_durante_la_enumeracion_no_se_resucita() {
+        con_cache(|_| {
+            let mut state = con_device(estado_vacio(), "SER1");
+            let (_, generacion) = prime_apps(&mut state, "SER1", lista());
+            let generacion = generacion.unwrap();
+            assert!(state.apps.contains_key("SER1"));
+
+            // `refresh_devices` ve que el teléfono se fue y limpia su rastro,
+            // mientras otra enumeración de adb seguía en vuelo sin el candado.
+            state.devices.remove("SER1");
+            state.apps.remove("SER1");
+            let gen_antes = state.icon_gen.clone();
+
+            let (apps, tardia) = prime_apps(&mut state, "SER1", lista());
+
+            // Sigue devolviendo la lista, pero sin numerar ni cachear.
+            assert_eq!(apps.len(), 2);
+            assert_eq!(tardia, None);
+            assert!(!state.apps.contains_key("SER1"), "se resucitó state.apps");
+            assert_eq!(state.icon_gen, gen_antes, "se tocó icon_gen");
+
+            // Y la extracción en vuelo no emite una señal de un teléfono ausente.
+            soltar_png("SER1", "org.uno");
+            assert_eq!(
+                apply_extracted_icons(&mut state, "SER1", generacion),
+                IconRefreshOutcome::Skip
+            );
+            assert!(!state.apps.contains_key("SER1"));
+        });
+    }
+}
+
 /// Los métodos sin UI que los consuma niegan antes de tocar el estado ni el bus:
 /// que ninguno se reabra sin una política es lo que fijan estas pruebas.
 #[cfg(test)]
@@ -1173,6 +1532,7 @@ mod deny_all_tests {
             state: Arc::new(Mutex::new(State {
                 devices: HashMap::new(),
                 apps: HashMap::new(),
+                icon_gen: HashMap::new(),
                 cameras: HashMap::new(),
                 windows: Default::default(),
                 webcam: Default::default(),

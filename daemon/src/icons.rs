@@ -122,13 +122,13 @@ fn safe_component(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
     /// `XDG_CACHE_HOME` es global al proceso: las pruebas que la tocan se
     /// turnan para no pisarse entre hilos.
-    static ENTORNO: Mutex<()> = Mutex::new(());
+    pub(crate) static ENTORNO: Mutex<()> = Mutex::new(());
 
     fn componentes_peligrosos(nombre: &str) -> bool {
         nombre.contains('/') || nombre.contains('\\') || nombre == "." || nombre == ".."
